@@ -13,6 +13,7 @@ import {
   Shield,
   Crown,
   GitBranch,
+  X,
 } from 'lucide-react';
 import { ChatSession, NavSection } from '../../types';
 import { WorkflowDefinition } from '../../types/workflow';
@@ -38,6 +39,7 @@ interface ChatSidebarProps {
   onNewWorkflow?: () => void;
   onDeleteWorkflow?: (id: string) => void;
   onOpenWorkflowsHistory?: () => void;
+  isMobile?: boolean;
 }
 
 export const ChatSidebar: React.FC<ChatSidebarProps> = ({
@@ -60,6 +62,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   onNewWorkflow,
   onDeleteWorkflow,
   onOpenWorkflowsHistory,
+  isMobile = false,
 }) => {
   const { profile, user } = useAuth();
   // Show at most top 5 conversations as specified
@@ -71,40 +74,59 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   const hasMoreThan5Workflows = (workflows || []).length > 5;
 
   return (
-    <aside style={{
-      width: isCollapsed ? '60px' : '260px',
-      background: 'var(--color-canvas)',
-      borderRight: '1px solid var(--border-subtle)',
-      display: 'flex',
-      flexDirection: 'column',
-      transition: 'width 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
-      overflow: 'hidden',
-      position: 'relative',
-      zIndex: 20,
-      flexShrink: 0
-    }}>
+    <aside
+      className={isMobile ? `mobile-sidebar-drawer ${isCollapsed ? 'mobile-sidebar-hidden' : ''}` : ''}
+      style={{
+        width: isMobile ? '280px' : isCollapsed ? '60px' : '260px',
+        background: 'var(--color-canvas)',
+        borderRight: '1px solid var(--border-subtle)',
+        display: 'flex',
+        flexDirection: 'column',
+        transition: isMobile ? 'transform 0.28s cubic-bezier(0.32, 0.72, 0, 1)' : 'width 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+        overflow: 'hidden',
+        position: isMobile ? 'fixed' : 'relative',
+        zIndex: isMobile ? 60 : 20,
+        flexShrink: 0
+      }}
+    >
       {/* 1. Header & New Chat Action */}
       <div style={{ padding: '14px 10px 10px 10px', borderBottom: '1px solid var(--border-subtle)' }}>
-        <button
-          onClick={() => {
-            onNewChat();
-            if (activeNavSection !== 'conversations') {
-              onSelectNavSection('conversations');
-            }
-          }}
-          className="pill-button-primary"
-          style={{
-            width: '100%',
-            justifyContent: isCollapsed ? 'center' : 'flex-start',
-            padding: isCollapsed ? '8px' : '8px 14px',
-            fontSize: '0.82rem',
-            whiteSpace: 'nowrap'
-          }}
-          title="New Conversation"
-        >
-          <Plus size={16} />
-          {!isCollapsed && <span>New Conversation</span>}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            onClick={() => {
+              onNewChat();
+              if (activeNavSection !== 'conversations') {
+                onSelectNavSection('conversations');
+              }
+              if (isMobile) onToggleCollapse();
+            }}
+            className="pill-button-primary mobile-touch-button"
+            style={{
+              flex: 1,
+              width: '100%',
+              justifyContent: isCollapsed && !isMobile ? 'center' : 'flex-start',
+              padding: isCollapsed && !isMobile ? '8px' : '8px 14px',
+              fontSize: '0.82rem',
+              whiteSpace: 'nowrap',
+              minHeight: '44px'
+            }}
+            title="New Conversation"
+          >
+            <Plus size={16} />
+            {(!isCollapsed || isMobile) && <span>New Conversation</span>}
+          </button>
+          {isMobile && (
+            <button
+              onClick={onToggleCollapse}
+              className="circle-button mobile-touch-button"
+              style={{ width: '44px', height: '44px', minWidth: '44px', minHeight: '44px' }}
+              title="Close menu"
+              aria-label="Close menu"
+            >
+              <X size={18} />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 2. Scrollable Body: Navigation Sections */}
@@ -190,12 +212,14 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                       if (activeNavSection !== 'conversations') {
                         onSelectNavSection('conversations');
                       }
+                      if (isMobile) onToggleCollapse();
                     }}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       padding: '8px 10px',
+                      minHeight: '44px',
                       borderRadius: '8px',
                       background: isActive ? 'var(--accent-user-bubble)' : 'transparent',
                       border: isActive ? '1px solid rgba(13, 50, 115, 0.15)' : '1px solid transparent',
@@ -317,12 +341,16 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           {/* SECTION 2: AGENT BUILDER STUDIO (Moved above Documents) */}
           <div>
             <div
-              onClick={() => onSelectNavSection('agent-builder')}
+              onClick={() => {
+                onSelectNavSection('agent-builder');
+                if (isMobile) onToggleCollapse();
+              }}
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: isCollapsed ? 'center' : 'space-between',
-                padding: isCollapsed ? '10px 0' : '9px 12px',
+                justifyContent: isCollapsed && !isMobile ? 'center' : 'space-between',
+                padding: isCollapsed && !isMobile ? '10px 0' : '10px 12px',
+                minHeight: '44px',
                 borderRadius: '8px',
                 background: activeNavSection === 'agent-builder' ? 'var(--accent-user-bubble)' : 'transparent',
                 border: activeNavSection === 'agent-builder' ? '1px solid rgba(13, 50, 115, 0.2)' : '1px solid transparent',
@@ -342,7 +370,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   size={16}
                   color={activeNavSection === 'agent-builder' ? '#0D3273' : 'var(--text-secondary)'}
                 />
-                {!isCollapsed && (
+                {(!isCollapsed || isMobile) && (
                   <span style={{
                     fontSize: '0.82rem',
                     fontWeight: activeNavSection === 'agent-builder' ? 700 : 500,
@@ -352,7 +380,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   </span>
                 )}
               </div>
-              {!isCollapsed && (
+              {(!isCollapsed || isMobile) && (
                 <span style={{
                   fontSize: '0.66rem',
                   background: activeNavSection === 'agent-builder' ? 'rgba(13, 50, 115, 0.15)' : 'var(--color-surface-subtle)',
@@ -524,12 +552,16 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
           {/* SECTION 3: DOCUMENTS */}
           <div
-            onClick={() => onSelectNavSection('documents')}
+            onClick={() => {
+              onSelectNavSection('documents');
+              if (isMobile) onToggleCollapse();
+            }}
             style={{
               display: 'flex',
               alignItems: 'center',
-              justifyContent: isCollapsed ? 'center' : 'space-between',
-              padding: isCollapsed ? '10px 0' : '9px 12px',
+              justifyContent: isCollapsed && !isMobile ? 'center' : 'space-between',
+              padding: isCollapsed && !isMobile ? '10px 0' : '10px 12px',
+              minHeight: '44px',
               borderRadius: '8px',
               background: activeNavSection === 'documents' ? 'var(--accent-user-bubble)' : 'transparent',
               border: activeNavSection === 'documents' ? '1px solid rgba(13, 50, 115, 0.2)' : '1px solid transparent',
@@ -549,7 +581,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                 size={16}
                 color={activeNavSection === 'documents' ? '#0D3273' : 'var(--text-secondary)'}
               />
-              {!isCollapsed && (
+              {(!isCollapsed || isMobile) && (
                 <span style={{
                   fontSize: '0.82rem',
                   fontWeight: activeNavSection === 'documents' ? 700 : 500,
@@ -559,7 +591,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                 </span>
               )}
             </div>
-            {!isCollapsed && (
+            {(!isCollapsed || isMobile) && (
               <span style={{
                 fontSize: '0.66rem',
                 background: activeNavSection === 'documents' ? 'rgba(13, 50, 115, 0.15)' : 'var(--color-surface-subtle)',
@@ -575,12 +607,16 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
           {/* SECTION 4: TOOLS */}
           <div
-            onClick={() => onSelectNavSection('tools')}
+            onClick={() => {
+              onSelectNavSection('tools');
+              if (isMobile) onToggleCollapse();
+            }}
             style={{
               display: 'flex',
               alignItems: 'center',
-              justifyContent: isCollapsed ? 'center' : 'space-between',
-              padding: isCollapsed ? '10px 0' : '9px 12px',
+              justifyContent: isCollapsed && !isMobile ? 'center' : 'space-between',
+              padding: isCollapsed && !isMobile ? '10px 0' : '10px 12px',
+              minHeight: '44px',
               borderRadius: '8px',
               background: activeNavSection === 'tools' ? 'var(--accent-user-bubble)' : 'transparent',
               border: activeNavSection === 'tools' ? '1px solid rgba(13, 50, 115, 0.2)' : '1px solid transparent',
@@ -600,7 +636,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                 size={16}
                 color={activeNavSection === 'tools' ? '#0D3273' : 'var(--text-secondary)'}
               />
-              {!isCollapsed && (
+              {(!isCollapsed || isMobile) && (
                 <span style={{
                   fontSize: '0.82rem',
                   fontWeight: activeNavSection === 'tools' ? 700 : 500,
@@ -610,7 +646,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                 </span>
               )}
             </div>
-            {!isCollapsed && (
+            {(!isCollapsed || isMobile) && (
               <span style={{
                 fontSize: '0.66rem',
                 background: activeNavSection === 'tools' ? 'rgba(13, 50, 115, 0.15)' : 'var(--color-surface-subtle)',
@@ -627,12 +663,16 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
           {/* SECTION 5: ACE ADMIN DASHBOARD (EXCLUSIVELY VISIBLE TO ACE USERS) */}
           {profile?.tier === 'ace' && (
             <div
-              onClick={() => onSelectNavSection('admin')}
+              onClick={() => {
+                onSelectNavSection('admin');
+                if (isMobile) onToggleCollapse();
+              }}
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: isCollapsed ? 'center' : 'space-between',
-                padding: isCollapsed ? '10px 0' : '9px 12px',
+                justifyContent: isCollapsed && !isMobile ? 'center' : 'space-between',
+                padding: isCollapsed && !isMobile ? '10px 0' : '10px 12px',
+                minHeight: '44px',
                 borderRadius: '8px',
                 background: activeNavSection === 'admin' ? '#0D3273' : 'transparent',
                 border: activeNavSection === 'admin' ? '1px solid #0D3273' : '1px solid transparent',
@@ -653,7 +693,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   size={16}
                   color={activeNavSection === 'admin' ? '#FFFFFF' : '#0D3273'}
                 />
-                {!isCollapsed && (
+                {(!isCollapsed || isMobile) && (
                   <span style={{
                     fontSize: '0.82rem',
                     fontWeight: activeNavSection === 'admin' ? 800 : 700,
@@ -663,7 +703,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                   </span>
                 )}
               </div>
-              {!isCollapsed && (
+              {(!isCollapsed || isMobile) && (
                 <span style={{
                   fontSize: '0.62rem',
                   background: activeNavSection === 'admin' ? 'rgba(255, 255, 255, 0.25)' : 'rgba(13, 50, 115, 0.1)',

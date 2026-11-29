@@ -632,7 +632,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         {/* Upload File Button (Images & PDFs) */}
         <button
           type="button"
+          className="mobile-touch-button"
           title="Upload photo or PDF document (Fast & Agentic LlamaCloud OCR)"
+          aria-label="Upload photo or PDF document"
           onClick={() => fileInputRef.current?.click()}
           style={{
             background: (selectedImage || attachedPdf) ? 'rgba(13, 50, 115, 0.1)' : 'transparent',
@@ -640,11 +642,15 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             borderRadius: '50%',
             color: (selectedImage || attachedPdf) ? '#0D3273' : 'var(--text-secondary)',
             cursor: 'pointer',
-            padding: '6px',
+            width: '44px',
+            height: '44px',
+            minWidth: '44px',
+            minHeight: '44px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            transition: 'all 0.15s'
+            transition: 'all 0.15s',
+            flexShrink: 0
           }}
           onMouseEnter={e => {
             if (!selectedImage && !attachedPdf) e.currentTarget.style.color = '#0D3273';
@@ -653,14 +659,16 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             if (!selectedImage && !attachedPdf) e.currentTarget.style.color = 'var(--text-secondary)';
           }}
         >
-          <Paperclip size={18} />
+          <Paperclip size={19} />
         </button>
 
         {/* Document Selector Button & Dropdown */}
         <div style={{ position: 'relative' }} ref={docPickerRef}>
           <button
             type="button"
+            className="mobile-touch-button"
             title="Attach files in scope for retrieval"
+            aria-label="Attach files in scope for retrieval"
             onClick={() => setIsDocPickerOpen(prev => !prev)}
             style={{
               background: (selectedDocumentIds && selectedDocumentIds.length > 0) ? 'rgba(13, 50, 115, 0.12)' : isDocPickerOpen ? 'rgba(0, 0, 0, 0.06)' : 'transparent',
@@ -668,12 +676,16 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               borderRadius: '50%',
               color: (selectedDocumentIds && selectedDocumentIds.length > 0) ? '#0D3273' : 'var(--text-secondary)',
               cursor: 'pointer',
-              padding: '6px',
+              width: '44px',
+              height: '44px',
+              minWidth: '44px',
+              minHeight: '44px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               position: 'relative',
-              transition: 'all 0.15s'
+              transition: 'all 0.15s',
+              flexShrink: 0
             }}
             onMouseEnter={e => {
               if (!selectedDocumentIds || selectedDocumentIds.length === 0) e.currentTarget.style.color = '#0D3273';
@@ -682,18 +694,18 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               if (!selectedDocumentIds || selectedDocumentIds.length === 0) e.currentTarget.style.color = 'var(--text-secondary)';
             }}
           >
-            <BookOpen size={18} />
+            <BookOpen size={19} />
             {selectedDocumentIds && selectedDocumentIds.length > 0 && (
               <span style={{
                 position: 'absolute',
-                top: '-2px',
-                right: '-2px',
-                width: '15px',
-                height: '15px',
+                top: '2px',
+                right: '2px',
+                width: '18px',
+                height: '18px',
                 borderRadius: '50%',
                 background: '#0D3273',
                 color: '#FFFFFF',
-                fontSize: '0.58rem',
+                fontSize: '0.62rem',
                 fontWeight: 800,
                 display: 'flex',
                 alignItems: 'center',
@@ -709,9 +721,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           {isDocPickerOpen && (
             <div style={{
               position: 'absolute',
-              bottom: '44px',
+              bottom: '50px',
               left: '0',
               width: '320px',
+              maxWidth: 'calc(100vw - 32px)',
               background: 'var(--color-surface-white)',
               border: '1.5px solid var(--border-dark)',
               borderRadius: '14px',
@@ -822,6 +835,16 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           onChange={e => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
+          onFocus={() => {
+            setTimeout(() => {
+              textareaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }, 250);
+          }}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          className="mobile-chat-textarea"
           placeholder={
             isStreaming
               ? "Generating response... (click ■ Stop to cancel and type a new query)"
@@ -843,10 +866,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             outline: 'none',
             color: 'var(--text-primary)',
             fontFamily: 'var(--font-sans)',
-            fontSize: '0.92rem',
+            fontSize: '16px',
             resize: 'none',
             lineHeight: 1.4,
-            padding: '6px 0',
+            padding: '8px 0',
             maxHeight: '120px'
           }}
         />
@@ -869,11 +892,15 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         {isStreaming ? (
           <button
             type="button"
+            className="mobile-touch-button"
             onClick={onStop}
             title="Stop Generating"
+            aria-label="Stop Generating"
             style={{
-              width: '34px',
-              height: '34px',
+              width: '44px',
+              height: '44px',
+              minWidth: '44px',
+              minHeight: '44px',
               borderRadius: '50%',
               background: '#EF4444',
               border: 'none',
@@ -886,17 +913,21 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               transition: 'transform 0.15s ease'
             }}
           >
-            <Square size={13} fill="#FFFFFF" />
+            <Square size={14} fill="#FFFFFF" />
           </button>
         ) : (
           <button
             type="button"
+            className="mobile-touch-button"
             onClick={() => handleSubmit()}
             disabled={!canSubmit}
             title={selectedImage ? "Send image & question" : "Send message"}
+            aria-label={selectedImage ? "Send image & question" : "Send message"}
             style={{
-              width: '34px',
-              height: '34px',
+              width: '44px',
+              height: '44px',
+              minWidth: '44px',
+              minHeight: '44px',
               borderRadius: '50%',
               background: canSubmit ? '#6366F1' : '#E2DDD4',
               border: 'none',
@@ -909,7 +940,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               transition: 'all 0.15s ease'
             }}
           >
-            <ArrowUp size={18} strokeWidth={2.4} />
+            <ArrowUp size={20} strokeWidth={2.4} />
           </button>
         )}
       </div>

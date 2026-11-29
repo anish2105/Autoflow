@@ -70,16 +70,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   };
 
   return (
-    <div style={{
-      display: 'flex',
-      flexDirection: 'column',
-      height: '100%',
-      position: 'relative',
-      padding: '16px 24px 20px 24px',
-      overflow: 'hidden',
-      background: 'var(--color-canvas)',
-      borderRight: '1px solid var(--border-subtle)'
-    }}>
+    <div
+      className="chat-panel-container"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+        position: 'relative',
+        padding: '16px 24px 20px 24px',
+        overflow: 'hidden',
+        background: 'var(--color-canvas)',
+        borderRight: '1px solid var(--border-subtle)',
+        width: '100%'
+      }}
+    >
       {/* Messages Scroll Area */}
       <div
         ref={scrollRef}
@@ -177,11 +181,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         }}>
           <button
             onClick={scrollToBottom}
-            className="pill-button-secondary"
+            className="pill-button-secondary mobile-touch-button"
             style={{
               boxShadow: '0 4px 14px rgba(0, 0, 0, 0.08)',
-              padding: '6px 16px',
-              fontSize: '0.8rem'
+              padding: '8px 18px',
+              fontSize: '0.8rem',
+              minHeight: '44px'
             }}
           >
             <ArrowDown size={14} />

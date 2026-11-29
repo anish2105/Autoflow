@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Menu, Activity, LogIn, LogOut, User as UserIcon, ChevronDown, Crown, Shield, Sparkles } from 'lucide-react';
+import { Menu, Activity, LogIn, LogOut, User as UserIcon, ChevronDown, Crown, Shield, Sparkles, MessageSquare } from 'lucide-react';
 import { ServerConfig, NavSection } from '../types';
 import { useAuth } from '../context/AuthContext';
 
@@ -11,6 +11,10 @@ interface HeaderProps {
   onShowLanding?: () => void;
   onRequestUpgrade?: () => void;
   onSelectNavSection?: (section: NavSection) => void;
+  isMobile?: boolean;
+  mobileView?: 'chat' | 'graph';
+  onToggleMobileView?: (view: 'chat' | 'graph') => void;
+  activeNavSection?: NavSection;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -20,6 +24,10 @@ export const Header: React.FC<HeaderProps> = ({
   onShowLanding,
   onRequestUpgrade,
   onSelectNavSection,
+  isMobile = false,
+  mobileView = 'chat',
+  onToggleMobileView,
+  activeNavSection = 'conversations',
 }) => {
   const { user, profile, loading, signInWithGoogle, signOut } = useAuth();
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -40,24 +48,27 @@ export const Header: React.FC<HeaderProps> = ({
   const avatarUrl = user?.user_metadata?.avatar_url || user?.user_metadata?.picture;
 
   return (
-    <header style={{
-      height: '56px',
-      padding: '0 24px',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      borderBottom: '1px solid var(--border-subtle)',
-      background: 'var(--color-canvas)',
-      zIndex: 40,
-      position: 'relative'
-    }}>
+    <header
+      className="app-header"
+      style={{
+        height: '56px',
+        padding: '0 24px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        borderBottom: '1px solid var(--border-subtle)',
+        background: 'var(--color-canvas)',
+        zIndex: 40,
+        position: 'relative'
+      }}
+    >
       {/* Left: Clean "AutoFlow" Title & Live Node Status */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '8px' : '14px' }}>
         <h1
           onClick={onShowLanding}
           style={{
             fontFamily: 'var(--font-serif)',
-            fontSize: '1.35rem',
+            fontSize: isMobile ? '1.2rem' : '1.35rem',
             fontWeight: 700,
             color: 'var(--text-primary)',
             letterSpacing: '-0.02em',
@@ -70,8 +81,8 @@ export const Header: React.FC<HeaderProps> = ({
           AutoFlow
         </h1>
 
-        {/* Live Graph Status Indicator */}
-        {activeNode && (
+        {/* Live Graph Status Indicator (Desktop only or compact on mobile) */}
+        {activeNode && !isMobile && (
           <div style={{
             display: 'flex',
             alignItems: 'center',
@@ -90,8 +101,67 @@ export const Header: React.FC<HeaderProps> = ({
         )}
       </div>
 
+      {/* Center: Mobile Single-Column Switcher (Chat vs Graph) */}
+      {isMobile && activeNavSection === 'conversations' && onToggleMobileView && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          background: 'var(--color-surface-subtle)',
+          borderRadius: '9999px',
+          padding: '2px',
+          border: '1px solid var(--border-subtle)'
+        }}>
+          <button
+            type="button"
+            onClick={() => onToggleMobileView('chat')}
+            style={{
+              padding: '6px 12px',
+              borderRadius: '9999px',
+              border: 'none',
+              background: mobileView === 'chat' ? 'var(--color-surface-white)' : 'transparent',
+              color: mobileView === 'chat' ? '#0D3273' : 'var(--text-secondary)',
+              fontWeight: mobileView === 'chat' ? 700 : 500,
+              fontSize: '0.76rem',
+              cursor: 'pointer',
+              minHeight: '36px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              boxShadow: mobileView === 'chat' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+              transition: 'all 0.15s ease'
+            }}
+          >
+            <MessageSquare size={13} />
+            <span>Chat</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleMobileView('graph')}
+            style={{
+              padding: '6px 12px',
+              borderRadius: '9999px',
+              border: 'none',
+              background: mobileView === 'graph' ? 'var(--color-surface-white)' : 'transparent',
+              color: mobileView === 'graph' ? '#0D3273' : 'var(--text-secondary)',
+              fontWeight: mobileView === 'graph' ? 700 : 500,
+              fontSize: '0.76rem',
+              cursor: 'pointer',
+              minHeight: '36px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              boxShadow: mobileView === 'graph' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+              transition: 'all 0.15s ease'
+            }}
+          >
+            <Activity size={13} />
+            <span>Graph</span>
+          </button>
+        </div>
+      )}
+
       {/* Right Controls: Auth Profile & Sidebar Menu */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '8px' : '12px' }}>
         {/* Auth Profile Section */}
         {!loading && (
           user ? (
@@ -387,11 +457,12 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Menu toggle */}
         <button
           onClick={onToggleSidebar}
-          className="circle-button"
-          style={{ width: '34px', height: '34px' }}
+          className="circle-button mobile-touch-button"
+          style={{ width: '44px', height: '44px', minWidth: '44px', minHeight: '44px' }}
           title="Toggle Sidebar Menu"
+          aria-label="Toggle Sidebar Menu"
         >
-          <Menu size={16} color="var(--text-primary)" />
+          <Menu size={18} color="var(--text-primary)" />
         </button>
       </div>
     </header>

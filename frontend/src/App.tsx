@@ -239,7 +239,22 @@ export const App: React.FC = () => {
     return savedId || (sessions[0]?.id ?? '');
   });
 
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
+  // Mobile responsive detection and single-column view state
+  const [isMobile, setIsMobile] = useState<boolean>(() => typeof window !== 'undefined' && window.innerWidth <= 768);
+  const [mobileView, setMobileView] = useState<'chat' | 'graph'>('chat');
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => typeof window !== 'undefined' && window.innerWidth <= 768);
+
+  useEffect(() => {
+    const handleResize = () => {
+      const mobile = window.innerWidth <= 768;
+      setIsMobile(mobile);
+      if (mobile && !isSidebarCollapsed) {
+        setIsSidebarCollapsed(true);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [isSidebarCollapsed]);
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(45);
   const [isDraggingSplitter, setIsDraggingSplitter] = useState<boolean>(false);
   const splitContainerRef = useRef<HTMLDivElement>(null);
@@ -1425,11 +1440,27 @@ export const App: React.FC = () => {
         onToggleSidebar={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
         onShowLanding={() => setShowLanding(true)}
         onRequestUpgrade={() => setIsUpgradeModalOpen(true)}
-        onSelectNavSection={setActiveNavSection}
+        onSelectNavSection={sec => {
+          setActiveNavSection(sec);
+          if (isMobile) setIsSidebarCollapsed(true);
+        }}
+        isMobile={isMobile}
+        mobileView={mobileView}
+        onToggleMobileView={setMobileView}
+        activeNavSection={activeNavSection}
       />
 
       {/* Body Area with Left Sidebar Menu + Active Section Panel */}
-      <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
+      <div style={{ display: 'flex', flex: 1, overflow: 'hidden', position: 'relative' }}>
+        {/* Mobile Backdrop Overlay */}
+        {isMobile && !isSidebarCollapsed && (
+          <div
+            className="mobile-sidebar-backdrop"
+            onClick={() => setIsSidebarCollapsed(true)}
+            aria-label="Close sidebar backdrop"
+          />
+        )}
+
         {/* Left Sidebar Menu */}
         <ChatSidebar
           sessions={sessions}
@@ -1437,16 +1468,21 @@ export const App: React.FC = () => {
           onSelectSession={id => {
             handleSelectSession(id);
             setActiveNavSection('conversations');
+            if (isMobile) setIsSidebarCollapsed(true);
           }}
           onNewChat={() => {
             handleNewChat();
             setActiveNavSection('conversations');
+            if (isMobile) setIsSidebarCollapsed(true);
           }}
           onDeleteSession={handleDeleteSession}
           isCollapsed={isSidebarCollapsed}
           onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
           activeNavSection={activeNavSection}
-          onSelectNavSection={setActiveNavSection}
+          onSelectNavSection={sec => {
+            setActiveNavSection(sec);
+            if (isMobile) setIsSidebarCollapsed(true);
+          }}
           onOpenHistory={() => setIsHistoryModalOpen(true)}
           onRequestUpgrade={() => setIsUpgradeModalOpen(true)}
           documentsCount={documents.length}
@@ -1456,10 +1492,17 @@ export const App: React.FC = () => {
           }}
           workflows={workflows}
           activeWorkflowId={activeWorkflowId}
-          onSelectWorkflow={handleSelectWorkflow}
-          onNewWorkflow={handleNewWorkflow}
+          onSelectWorkflow={wfId => {
+            handleSelectWorkflow(wfId);
+            if (isMobile) setIsSidebarCollapsed(true);
+          }}
+          onNewWorkflow={() => {
+            handleNewWorkflow();
+            if (isMobile) setIsSidebarCollapsed(true);
+          }}
           onDeleteWorkflow={handleDeleteWorkflow}
           onOpenWorkflowsHistory={() => setIsWorkflowsHistoryOpen(true)}
+          isMobile={isMobile}
         />
 
         {/* Dynamic Main Workspace depending on activeNavSection */}
@@ -1471,52 +1514,90 @@ export const App: React.FC = () => {
               userSelect: isDraggingSplitter ? 'none' : 'auto',
             }}
           >
-            {/* Chatbot Interface */}
-            <div style={{ flex: 1, height: '100%', overflow: 'hidden' }}>
-              <ChatPanel
-                messages={activeSession.messages}
-                onSendMessage={handleSendMessage}
-                onStop={handleStop}
-                onClear={handleClear}
-                isStreaming={isStreaming}
-                isLoadingHistory={loadingHistory}
-                availableDocuments={documents}
-                selectedDocumentIds={selectedDocIds}
-                onSelectedDocumentsChange={handleSelectedDocsChange}
-                onRequestUpgrade={() => setIsUpgradeModalOpen(true)}
-                tools={tools}
-              />
-            </div>
+            {/* Mobile View: Render either Chat or Graph in full-width single column */}
+            {isMobile ? (
+              mobileView === 'chat' ? (
+                <div style={{ flex: 1, width: '100%', height: '100%', overflow: 'hidden' }}>
+                  <ChatPanel
+                    messages={activeSession.messages}
+                    onSendMessage={handleSendMessage}
+                    onStop={handleStop}
+                    onClear={handleClear}
+                    isStreaming={isStreaming}
+                    isLoadingHistory={loadingHistory}
+                    availableDocuments={documents}
+                    selectedDocumentIds={selectedDocIds}
+                    onSelectedDocumentsChange={handleSelectedDocsChange}
+                    onRequestUpgrade={() => setIsUpgradeModalOpen(true)}
+                    tools={tools}
+                  />
+                </div>
+              ) : (
+                <div style={{ flex: 1, width: '100%', height: '100%', overflow: 'hidden' }}>
+                  <GraphPanel
+                    schema={schema}
+                    activeNode={activeNode}
+                    activeTool={activeTool}
+                    events={activeSession.events}
+                    messages={activeSession.messages}
+                    isStreaming={isStreaming}
+                    panelWidth={100}
+                    onWidthChange={setRightPanelWidth}
+                    availableDocuments={documents}
+                  />
+                </div>
+              )
+            ) : (
+              /* Desktop View: Side-by-Side with draggable divider */
+              <>
+                {/* Chatbot Interface */}
+                <div style={{ flex: 1, height: '100%', overflow: 'hidden' }}>
+                  <ChatPanel
+                    messages={activeSession.messages}
+                    onSendMessage={handleSendMessage}
+                    onStop={handleStop}
+                    onClear={handleClear}
+                    isStreaming={isStreaming}
+                    isLoadingHistory={loadingHistory}
+                    availableDocuments={documents}
+                    selectedDocumentIds={selectedDocIds}
+                    onSelectedDocumentsChange={handleSelectedDocsChange}
+                    onRequestUpgrade={() => setIsUpgradeModalOpen(true)}
+                    tools={tools}
+                  />
+                </div>
 
-            {/* Draggable Divider Handle */}
-            <div
-              onMouseDown={handleSplitterMouseDown}
-              className={`split-resizer ${isDraggingSplitter ? 'dragging' : ''}`}
-              title="Drag to resize panel width"
-            />
+                {/* Draggable Divider Handle */}
+                <div
+                  onMouseDown={handleSplitterMouseDown}
+                  className={`split-resizer ${isDraggingSplitter ? 'dragging' : ''}`}
+                  title="Drag to resize panel width"
+                />
 
-            {/* Real-time Execution Flow Right Panel with Width Controls */}
-            <div
-              style={{
-                width: `${rightPanelWidth}%`,
-                minWidth: '280px',
-                maxWidth: '75%',
-                height: '100%',
-                overflow: 'hidden',
-              }}
-            >
-              <GraphPanel
-                schema={schema}
-                activeNode={activeNode}
-                activeTool={activeTool}
-                events={activeSession.events}
-                messages={activeSession.messages}
-                isStreaming={isStreaming}
-                panelWidth={rightPanelWidth}
-                onWidthChange={setRightPanelWidth}
-                availableDocuments={documents}
-              />
-            </div>
+                {/* Real-time Execution Flow Right Panel with Width Controls */}
+                <div
+                  style={{
+                    width: `${rightPanelWidth}%`,
+                    minWidth: '280px',
+                    maxWidth: '75%',
+                    height: '100%',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <GraphPanel
+                    schema={schema}
+                    activeNode={activeNode}
+                    activeTool={activeTool}
+                    events={activeSession.events}
+                    messages={activeSession.messages}
+                    isStreaming={isStreaming}
+                    panelWidth={rightPanelWidth}
+                    onWidthChange={setRightPanelWidth}
+                    availableDocuments={documents}
+                  />
+                </div>
+              </>
+            )}
           </main>
         ) : activeNavSection === 'documents' ? (
           <main style={{ flex: 1, height: '100%', overflow: 'hidden' }}>

@@ -218,6 +218,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, enabledToolId
               <img
                 src={message.imageData}
                 alt="Uploaded attachment"
+                loading="lazy"
+                decoding="async"
                 style={{
                   maxWidth: '100%',
                   maxHeight: '260px',
@@ -452,6 +454,23 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, enabledToolId
                     />
                   );
                 },
+                img({ src, alt }) {
+                  return (
+                    <img
+                      src={src}
+                      alt={alt || ''}
+                      loading="lazy"
+                      decoding="async"
+                      style={{
+                        maxWidth: '100%',
+                        height: 'auto',
+                        borderRadius: '8px',
+                        margin: '8px 0',
+                        display: 'block'
+                      }}
+                    />
+                  );
+                },
                 table({ children }) {
                   return (
                     <div style={{ overflowX: 'auto', margin: '14px 0' }}>
@@ -543,18 +562,21 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, enabledToolId
                 {/* Copy Response Button */}
                 <button
                   onClick={handleCopyAssistant}
+                  className="mobile-touch-button"
                   title="Copy response markdown"
+                  aria-label="Copy response markdown"
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: '5px',
                     background: 'transparent',
                     border: '1px solid var(--border-subtle)',
-                    borderRadius: '6px',
-                    padding: '3px 8px',
-                    fontSize: '0.74rem',
+                    borderRadius: '8px',
+                    padding: '6px 12px',
+                    fontSize: '0.78rem',
                     color: 'var(--text-secondary)',
                     cursor: 'pointer',
+                    minHeight: '36px',
                     transition: 'all 0.15s ease'
                   }}
                   onMouseEnter={e => {
@@ -566,7 +588,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, enabledToolId
                     e.currentTarget.style.borderColor = 'var(--border-subtle)';
                   }}
                 >
-                  {assistantCopied ? <Check size={12} color="#10B981" /> : <Copy size={12} />}
+                  {assistantCopied ? <Check size={13} color="#10B981" /> : <Copy size={13} />}
                   <span>{assistantCopied ? 'Copied' : 'Copy'}</span>
                 </button>
 
@@ -575,18 +597,21 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, enabledToolId
                   <div ref={dropdownRef} style={{ position: 'relative' }}>
                     <button
                       onClick={() => setExportOpen(!exportOpen)}
+                      className="mobile-touch-button"
                       title="Export response to TXT, PDF, or Excel"
+                      aria-label="Export response"
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '5px',
                         background: exportOpen ? 'var(--color-surface-subtle)' : 'transparent',
                         border: '1px solid var(--border-subtle)',
-                        borderRadius: '6px',
-                        padding: '3px 8px',
-                        fontSize: '0.74rem',
+                        borderRadius: '8px',
+                        padding: '6px 12px',
+                        fontSize: '0.78rem',
                         color: 'var(--text-secondary)',
                         cursor: 'pointer',
+                        minHeight: '36px',
                         transition: 'all 0.15s ease'
                       }}
                       onMouseEnter={e => {

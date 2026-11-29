@@ -46,6 +46,8 @@
 
 html {
   scroll-behavior: smooth;
+  height: 100%;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
@@ -53,13 +55,17 @@ body {
   background-color: var(--color-canvas);
   color: var(--text-primary);
   min-height: 100vh;
+  min-height: 100dvh;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
 }
 
 body:has(.app-layout) {
   overflow: hidden;
+  height: 100vh;
+  height: 100dvh;
 }
 
 .landing-page-root {
@@ -156,14 +162,26 @@ body:has(.app-layout) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: 50%;
   border: 1.5px solid var(--border-strong);
   background: var(--color-surface-white);
   color: var(--text-primary);
   cursor: pointer;
   transition: all 0.15s ease;
+  touch-action: manipulation;
+}
+
+.touch-target-44 {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
 }
 
 .circle-button:hover {
@@ -209,7 +227,11 @@ body:has(.app-layout) {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
   background-color: var(--color-canvas);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .main-content {
@@ -217,7 +239,9 @@ body:has(.app-layout) {
   flex: 1;
   overflow: hidden;
   height: calc(100vh - 56px);
+  height: calc(100dvh - 56px);
   position: relative;
+  width: 100%;
 }
 
 .split-resizer {
@@ -615,4 +639,115 @@ body:has(.app-layout) {
   pointer-events: none;
   z-index: 0;
 }
+
+/* ==============================================================================
+   Mobile-First & Touch-Friendly Responsive Media Queries (<= 768px)
+   ============================================================================== */
+@media screen and (max-width: 768px) {
+  /* Prevent horizontal scrolling and rubber-banding jitter */
+  html, body {
+    overflow-x: hidden;
+    width: 100%;
+    position: relative;
+  }
+
+  /* Single Column Main Viewport */
+  .main-content {
+    flex-direction: column !important;
+    height: calc(100dvh - 56px) !important;
+    width: 100% !important;
+    overflow: hidden;
+  }
+
+  /* Hide Desktop Split Resizer on Mobile */
+  .split-resizer {
+    display: none !important;
+  }
+
+  /* Mobile Slide-Over Sidebar Drawer */
+  .mobile-sidebar-drawer {
+    position: fixed !important;
+    top: 0 !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    width: 280px !important;
+    max-width: 85vw !important;
+    height: 100dvh !important;
+    z-index: 60 !important;
+    box-shadow: 8px 0 32px rgba(15, 23, 42, 0.28) !important;
+    background: var(--color-canvas) !important;
+    transform: translateX(0);
+    transition: transform 0.28s cubic-bezier(0.32, 0.72, 0, 1) !important;
+  }
+
+  .mobile-sidebar-hidden {
+    transform: translateX(-100%) !important;
+    pointer-events: none !important;
+    visibility: hidden !important;
+  }
+
+  .mobile-sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.45);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+    z-index: 55;
+    animation: fadeInPop 0.2s ease-out;
+  }
+
+  /* Chat Input on Mobile: Minimum 16px to prevent iOS Safari auto-zoom */
+  .mobile-chat-textarea {
+    font-size: 16px !important;
+    line-height: 1.45 !important;
+  }
+
+  /* Touch-Friendly Action Buttons */
+  .mobile-touch-button {
+    min-width: 44px !important;
+    min-height: 44px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    touch-action: manipulation !important;
+  }
+
+  /* Chat Panel Container Padding on Small Screens */
+  .chat-panel-container {
+    padding: 10px 12px max(12px, env(safe-area-inset-bottom, 12px)) 12px !important;
+    border-right: none !important;
+    width: 100% !important;
+  }
+
+  /* App Header responsive padding */
+  .app-header {
+    padding: 0 12px !important;
+  }
+
+  /* Responsive Markdown code blocks & tables */
+  .markdown-body table, .parsed-doc-reader table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    white-space: nowrap;
+  }
+
+  .markdown-body pre {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Modal responsiveness for mobile */
+  .mobile-modal-sheet {
+    width: 95vw !important;
+    max-width: 95vw !important;
+    max-height: 90dvh !important;
+    margin: 16px auto !important;
+    padding: 16px !important;
+    border-radius: 16px !important;
+  }
+}
+
 
