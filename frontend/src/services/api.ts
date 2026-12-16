@@ -165,7 +165,18 @@ export async function streamChat(
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(errorText || `HTTP Error ${response.status}`);
+      let cleanMessage = errorText || `HTTP Error ${response.status}`;
+      try {
+        const parsed = JSON.parse(errorText);
+        if (parsed && typeof parsed.detail === 'string') {
+          cleanMessage = parsed.detail;
+        } else if (parsed && typeof parsed.error === 'string') {
+          cleanMessage = parsed.error;
+        }
+      } catch {
+        // Keep plain text body
+      }
+      throw new Error(cleanMessage);
     }
 
     if (!response.body) {

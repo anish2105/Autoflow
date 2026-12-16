@@ -4,43 +4,93 @@ import time
 import uuid
 import re
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Depends
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
+from langgraph.errors import GraphRecursionError
 
 from config import settings
-from agent.chatbot_graph import chatbot_graph, memory_checkpointer
+from agent.chatbot_graph import (
+    chatbot_graph,
+    memory_checkpointer,
+    synthesize_recursion_fallback,
+)
 from agent.state import AgentState, extract_text_content
 from auth import (
     get_optional_user,
     check_chat_quota_allowed,
     filter_tools_for_user_tier,
 )
-from db import ChatRepository
+from db import ChatRepository, EvalRepository
 from db.tier_repository import TierRepository
+from services.eval_service import EvalService
 from services.langfuse_service import LangfuseService
+from utils.error_formatter import format_graceful_error
 from utils.rag_terminal_logger import RAGTerminalLogger
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
 
+DEFAULT_RECURSION_LIMIT = 16
 
-def format_graceful_error(err: Exception) -> str:
-    """Format technical backend exceptions into clean, human-readable user guidance."""
-    if isinstance(err, HTTPException):
-        return f"⚠️ **Tier Limit:** {err.detail}"
-    err_str = str(err)
-    if any(k in err_str for k in ["429", "RESOURCE_EXHAUSTED", "quota", "Rate limit"]):
-        retry_match = re.search(r"retry in ([\d\.]+s?)", err_str, re.IGNORECASE)
-        delay_info = f" (Suggested wait: ~{retry_match.group(1)})" if retry_match else " (Suggested wait: ~30 seconds)"
-        return (
-            f"**Google Gemini Free-Tier Quota / Rate Limit Exceeded (429)**\n\n"
-            f"The request temporarily exceeded the per-minute token limit{delay_info}. "
-            f"Please wait a few moments before submitting another request or upgrade your Google AI Studio quota."
-        )
-    if "API_KEY" in err_str or "invalid api key" in err_str.lower():
-        return "Authentication Error: Invalid or missing `GEMINI_API_KEY` in server configuration."
-    return err_str
+
+def _build_turn_input_payload(
+    request: "ChatRequest",
+    existing_state: Any,
+    user_langchain_msg: HumanMessage,
+    valid_b64: Optional[str],
+    valid_mime: Optional[str],
+    conversation_id: Optional[str] = None,
+    persisted_memory: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Construct LangGraph turn input state with clean loop/circuit-breaker resets and persisted memory."""
+    turn_guard_defaults: Dict[str, Any] = {
+        "attempted_tool_signatures": [],
+        "failed_tool_counts": {},
+        "disabled_turn_tools": [],
+        "total_tool_calls": 0,
+    }
+    if existing_state and existing_state.values:
+        payload: Dict[str, Any] = {
+            "messages": [user_langchain_msg],
+            "current_node": "__start__",
+            "status": "started",
+            "iteration_count": 0,
+            "last_tool_call": None,
+            "research_goal": request.message,
+            "validation": None,
+            "evidence": [],
+            "tool_results": [],
+            **turn_guard_defaults,
+        }
+        if conversation_id:
+            payload["conversation_id"] = conversation_id
+        if request.selected_file_ids is not None:
+            payload["selected_file_ids"] = request.selected_file_ids
+        if request.enabled_tools is not None:
+            payload["enabled_tools"] = request.enabled_tools
+        if request.system_prompt_prefix is not None:
+            payload["system_prompt_prefix"] = request.system_prompt_prefix
+        return payload
+
+    messages = parse_history_to_messages(request.history or [], request.message, valid_b64, valid_mime)
+    mem = persisted_memory or {}
+    return {
+        "messages": messages,
+        "current_node": "__start__",
+        "execution_steps": [],
+        "last_tool_call": None,
+        "status": "started",
+        "summary": mem.get("memory_summary"),
+        "memory_facts": mem.get("memory_facts") or {},
+        "summarized_message_count": 0,
+        "conversation_id": conversation_id,
+        "enabled_tools": request.enabled_tools,
+        "selected_file_ids": request.selected_file_ids or [],
+        "retrieved_chunks": [],
+        "system_prompt_prefix": request.system_prompt_prefix,
+        **turn_guard_defaults,
+    }
 
 
 def get_scoped_thread_id(raw_thread_id: str, user: Dict[str, Any]) -> str:
@@ -358,12 +408,19 @@ async def clear_thread(thread_id: str, user: Dict[str, Any] = Depends(get_option
     summary="Synchronous Chat Invocation (One-Shot)",
     description="Executes the full LangGraph chatbot workflow from start to finish and returns the final synthesized response."
 )
-async def invoke_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_optional_user)):
+async def invoke_chat(
+    request: ChatRequest,
+    background_tasks: BackgroundTasks,
+    user: Dict[str, Any] = Depends(get_optional_user),
+):
     """Asynchronously invoke the LangGraph chatbot pipeline with checkpointer memory."""
     try:
         raw_thread_id = request.thread_id or str(uuid.uuid4())
         scoped_thread_id = get_scoped_thread_id(raw_thread_id, user)
-        config = {"configurable": {"thread_id": scoped_thread_id}}
+        config = {
+            "configurable": {"thread_id": scoped_thread_id},
+            "recursion_limit": DEFAULT_RECURSION_LIMIT,
+        }
 
         user_tag = user.get("email") or ("User: " + user.get("user_id") if user.get("authenticated") else "Anonymous")
         print(f"\n{'='*70}")
@@ -418,46 +475,36 @@ async def invoke_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
                 "langfuse_tags": ["autoflow", "invoke"],
             }
 
-        # Check existing state in checkpointer
+        # Check existing state in checkpointer (hydrate memory_facts/summary from Supabase on cold start)
         existing_state = chatbot_graph.get_state(config)
-        if existing_state and existing_state.values:
-            input_payload = {
-                "messages": [user_langchain_msg],
-                "current_node": "__start__",
-                "status": "started",
-                "iteration_count": 0,
-                "last_tool_call": None,
-                "research_goal": request.message,
-                "validation": None,
-                "evidence": [],
-                "tool_results": [],
-            }
-            if request.selected_file_ids is not None:
-                input_payload["selected_file_ids"] = request.selected_file_ids
-            if request.enabled_tools is not None:
-                input_payload["enabled_tools"] = request.enabled_tools
-            if request.system_prompt_prefix is not None:
-                input_payload["system_prompt_prefix"] = request.system_prompt_prefix
-        else:
-            messages = parse_history_to_messages(request.history or [], request.message, valid_b64, valid_mime)
-            input_payload = {
-                "messages": messages,
-                "current_node": "__start__",
-                "execution_steps": [],
-                "last_tool_call": None,
-                "status": "started",
-                "summary": None,
-                "summarized_message_count": 0,
-                "enabled_tools": request.enabled_tools,
-                "selected_file_ids": request.selected_file_ids or [],
-                "retrieved_chunks": [],
-                "system_prompt_prefix": request.system_prompt_prefix,
-            }
+        persisted_memory = None
+        conv_uuid = raw_thread_id if user.get("authenticated") else None
+        if conv_uuid and (not existing_state or not existing_state.values):
+            persisted_memory = await ChatRepository.get_conversation_memory(conv_uuid)
+        input_payload = _build_turn_input_payload(
+            request=request,
+            existing_state=existing_state,
+            user_langchain_msg=user_langchain_msg,
+            valid_b64=valid_b64,
+            valid_mime=valid_mime,
+            conversation_id=conv_uuid,
+            persisted_memory=persisted_memory,
+        )
 
-        final_state = await chatbot_graph.ainvoke(input_payload, config=config)
-        
-        last_msg = final_state["messages"][-1]
-        response_text = extract_text_content(last_msg.content)
+        try:
+            final_state = await chatbot_graph.ainvoke(input_payload, config=config)
+            last_msg = final_state["messages"][-1]
+            response_text = extract_text_content(last_msg.content)
+            run_status = final_state.get("status", "completed")
+        except GraphRecursionError:
+            print(f"[AutoFlow API] Recursion limit ({DEFAULT_RECURSION_LIMIT}) reached in /invoke; synthesizing fallback response.")
+            chk = chatbot_graph.get_state(config)
+            final_state = dict(chk.values) if chk and chk.values else {}
+            response_text = await synthesize_recursion_fallback(
+                research_goal=request.message,
+                state_values=final_state,
+            )
+            run_status = "completed_with_fallback"
 
         # Record Task Completeness Validator score to Langfuse (Phase 3)
         val_data = final_state.get("validation")
@@ -486,12 +533,23 @@ async def invoke_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
         if request.image_data:
             TierRepository.increment_usage(user_id=user_id, resource="images", amount=1)
 
+        # Schedule asynchronous post-turn evaluation (faithfulness, RAG context, citations)
+        background_tasks.add_task(
+            EvalService.evaluate_run_async,
+            user_query=request.message,
+            response_text=response_text,
+            evidence_items=list(final_state.get("evidence", [])),
+            run_id=None,
+            trace_id=trace_id,
+            session_id=raw_thread_id,
+        )
+
         return {
             "thread_id": raw_thread_id,
             "trace_id": trace_id,
             "response": response_text,
             "execution_steps": final_state.get("execution_steps", []),
-            "status": final_state.get("status", "completed"),
+            "status": run_status,
         }
     except Exception as e:
         print(f"[AutoFlow API] Error in invoke_chat: {e}")
@@ -512,7 +570,10 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
     
     raw_thread_id = request.thread_id or str(uuid.uuid4())
     scoped_thread_id = get_scoped_thread_id(raw_thread_id, user)
-    config = {"configurable": {"thread_id": scoped_thread_id}}
+    config = {
+        "configurable": {"thread_id": scoped_thread_id},
+        "recursion_limit": DEFAULT_RECURSION_LIMIT,
+    }
     start_time = time.time()
 
     is_authenticated = user.get("authenticated", False)
@@ -529,7 +590,10 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
             conv_id = await ChatRepository.ensure_conversation(raw_thread_id, user_id, title=title)
             raw_thread_id = conv_id
             scoped_thread_id = get_scoped_thread_id(raw_thread_id, user)
-            config = {"configurable": {"thread_id": scoped_thread_id}}
+            config = {
+                "configurable": {"thread_id": scoped_thread_id},
+                "recursion_limit": DEFAULT_RECURSION_LIMIT,
+            }
 
             seq_num = len(request.history or []) + 1
             user_msg = await ChatRepository.save_message(conv_id, "user", request.message, seq_num)
@@ -562,6 +626,8 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
 
     async def event_generator():
         accumulated_text = ""
+        streamed_evidence: List[Dict[str, Any]] = []
+        tool_inputs_by_run_id: Dict[str, Any] = {}
         try:
             # 1. Enforce RBAC Quota and Filter Tools
             profile = TierRepository.get_user_profile(user_id=user_id, email=user.get("email"))
@@ -600,41 +666,21 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
                     "langfuse_tags": ["autoflow", "stream"],
                 }
 
-            # Check existing state in checkpointer
+            # Check existing state in checkpointer (hydrate memory_facts/summary from Supabase on cold start)
             existing_state = chatbot_graph.get_state(config)
-            if existing_state and existing_state.values:
-                input_payload = {
-                    "messages": [user_langchain_msg],
-                    "current_node": "__start__",
-                    "status": "started",
-                    "iteration_count": 0,
-                    "last_tool_call": None,
-                    "research_goal": request.message,
-                    "validation": None,
-                    "evidence": [],
-                    "tool_results": [],
-                }
-                if request.selected_file_ids is not None:
-                    input_payload["selected_file_ids"] = request.selected_file_ids
-                if request.enabled_tools is not None:
-                    input_payload["enabled_tools"] = request.enabled_tools
-                if request.system_prompt_prefix is not None:
-                    input_payload["system_prompt_prefix"] = request.system_prompt_prefix
-            else:
-                messages = parse_history_to_messages(request.history or [], request.message, valid_b64, valid_mime)
-                input_payload = {
-                    "messages": messages,
-                    "current_node": "__start__",
-                    "execution_steps": [],
-                    "last_tool_call": None,
-                    "status": "started",
-                    "summary": None,
-                    "summarized_message_count": 0,
-                    "enabled_tools": request.enabled_tools,
-                    "selected_file_ids": request.selected_file_ids or [],
-                    "retrieved_chunks": [],
-                    "system_prompt_prefix": request.system_prompt_prefix,
-                }
+            persisted_memory = None
+            conv_uuid = raw_thread_id if is_authenticated else None
+            if conv_uuid and (not existing_state or not existing_state.values):
+                persisted_memory = await ChatRepository.get_conversation_memory(conv_uuid)
+            input_payload = _build_turn_input_payload(
+                request=request,
+                existing_state=existing_state,
+                user_langchain_msg=user_langchain_msg,
+                valid_b64=valid_b64,
+                valid_mime=valid_mime,
+                conversation_id=conv_uuid,
+                persisted_memory=persisted_memory,
+            )
 
             # Emit initial workflow start event with thread_id
             yield {
@@ -649,153 +695,179 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
             await asyncio.sleep(0.01)
 
             # Stream LangGraph events using astream_events v2 with thread config
-            async for event in chatbot_graph.astream_events(input_payload, config=config, version="v2"):
-                kind = event.get("event")
-                name = event.get("name", "")
-                data = event.get("data", {})
+            recursion_hit = False
+            try:
+                async for event in chatbot_graph.astream_events(input_payload, config=config, version="v2"):
+                    kind = event.get("event")
+                    name = event.get("name", "")
+                    data = event.get("data", {})
 
-                # 1. Graph / Node on_chain_start
-                if kind == "on_chain_start":
-                    node_name = event.get("metadata", {}).get("langgraph_node")
-                    if node_name:
-                        yield {
-                            "event": "node_start",
-                            "data": json.dumps({
-                                "node": node_name,
-                                "name": name,
-                                "timestamp": time.time(),
-                                "thread_id": raw_thread_id,
-                            })
-                        }
-
-                # 2. Graph / Node on_chain_end
-                elif kind == "on_chain_end":
-                    node_name = event.get("metadata", {}).get("langgraph_node")
-                    # Ignore router conditional edges (should_continue_validator, should_continue_agent)
-                    if node_name and not name.startswith("should_continue_"):
-                        node_output = data.get("output", {})
-                        yield {
-                            "event": "node_end",
-                            "data": json.dumps({
-                                "node": node_name,
-                                "name": name,
-                                "output": str(node_output)[:300],
-                                "thread_id": raw_thread_id,
-                            })
-                        }
-                        
-                        # Save execution step to Supabase if authenticated
-                        if db_run_id:
-                            nonlocal step_counter
-                            step_counter += 1
-                            step_output = node_output
-                            if node_name == "validator" and isinstance(node_output, dict):
-                                step_output = node_output.get("validation", node_output)
-                            await ChatRepository.save_execution_step(
-                                run_id=db_run_id,
-                                step_number=step_counter,
-                                node=node_name,
-                                step_type=node_name,
-                                action=f"Completed {node_name}",
-                                status="success",
-                                output_data=step_output
-                            )
-
-                        # Capture agent synthesized response if streaming chunks did not arrive
-                        if node_name == "agent" and isinstance(node_output, dict):
-                            out_msgs = node_output.get("messages", [])
-                            for m in out_msgs:
-                                if isinstance(m, AIMessage):
-                                    synthesized_str = extract_text_content(m.content).strip()
-                                    if synthesized_str and not accumulated_text:
-                                        accumulated_text = synthesized_str
-                                        yield {
-                                            "event": "token",
-                                            "data": json.dumps({"delta": synthesized_str, "thread_id": raw_thread_id})
-                                        }
-
-                        # Emit custom validation_result event when validator finishes
-                        if node_name == "validator" and isinstance(node_output, dict):
-                            val_data = node_output.get("validation", {})
-                            if val_data:
-                                # Phase 3: Push Task Completeness score & critique to Langfuse
-                                if trace_id:
-                                    LangfuseService.record_validation_score(
-                                        trace_id=trace_id,
-                                        completeness_score=val_data.get("completeness_score", 100.0),
-                                        critique=val_data.get("critique", ""),
-                                        session_id=raw_thread_id,
-                                        issues=val_data.get("issues", []),
-                                    )
-                                yield {
-                                    "event": "validation_result",
-                                    "data": json.dumps({
-                                        "sufficient": val_data.get("sufficient", True),
-                                        "completeness_score": val_data.get("completeness_score", 100.0 if val_data.get("sufficient", True) else 60.0),
-                                        "confidence": val_data.get("confidence", 1.0),
-                                        "missing_information": val_data.get("missing_information", []),
-                                        "issues": val_data.get("issues", []),
-                                        "critique": val_data.get("critique", ""),
-                                        "thread_id": raw_thread_id,
-                                        "trace_id": trace_id,
-                                    })
-                                }
-
-                # 3. LLM streaming token chunks
-                elif kind == "on_chat_model_stream":
-                    chunk = data.get("chunk")
-                    if chunk and hasattr(chunk, "content") and chunk.content:
-                        text_chunk = extract_text_content(chunk.content)
-                        if text_chunk:
-                            accumulated_text += text_chunk
+                    # 1. Graph / Node on_chain_start
+                    if kind == "on_chain_start":
+                        node_name = event.get("metadata", {}).get("langgraph_node")
+                        if node_name:
                             yield {
-                                "event": "token",
-                                "data": json.dumps({"delta": text_chunk, "thread_id": raw_thread_id})
+                                "event": "node_start",
+                                "data": json.dumps({
+                                    "node": node_name,
+                                    "name": name,
+                                    "timestamp": time.time(),
+                                    "thread_id": raw_thread_id,
+                                })
                             }
 
-                # 4. Tool calls started by LLM
-                elif kind == "on_tool_start":
-                    tool_input = data.get("input", {})
-                    tool_run_id = event.get("run_id") or str(uuid.uuid4())[:8]
-                    yield {
-                        "event": "tool_start",
-                        "data": json.dumps({
-                            "id": tool_run_id,
-                            "node": "tools",
-                            "tool_name": name,
-                            "input": tool_input,
-                            "thread_id": raw_thread_id,
-                        })
-                    }
+                    # 2. Graph / Node on_chain_end
+                    elif kind == "on_chain_end":
+                        node_name = event.get("metadata", {}).get("langgraph_node")
+                        # Ignore router conditional edges (should_continue_validator, should_continue_agent)
+                        if node_name and not name.startswith("should_continue_"):
+                            node_output = data.get("output", {})
+                            yield {
+                                "event": "node_end",
+                                "data": json.dumps({
+                                    "node": node_name,
+                                    "name": name,
+                                    "output": str(node_output)[:300],
+                                    "thread_id": raw_thread_id,
+                                })
+                            }
+                            
+                            # Save execution step to Supabase if authenticated
+                            if db_run_id:
+                                nonlocal step_counter
+                                step_counter += 1
+                                step_output = node_output
+                                if node_name == "validator" and isinstance(node_output, dict):
+                                    step_output = node_output.get("validation", node_output)
+                                await ChatRepository.save_execution_step(
+                                    run_id=db_run_id,
+                                    step_number=step_counter,
+                                    node=node_name,
+                                    step_type=node_name,
+                                    action=f"Completed {node_name}",
+                                    status="success",
+                                    output_data=step_output
+                                )
 
-                # 5. Tool execution completed
-                elif kind == "on_tool_end":
-                    tool_output = data.get("output", "")
-                    tool_run_id = event.get("run_id")
-                    output_text = extract_text_content(getattr(tool_output, "content", tool_output))
-                    yield {
-                        "event": "tool_end",
-                        "data": json.dumps({
-                            "id": tool_run_id,
-                            "node": "tools",
-                            "tool_name": name,
+                            # Capture agent synthesized response if streaming chunks did not arrive
+                            if node_name == "agent" and isinstance(node_output, dict):
+                                out_msgs = node_output.get("messages", [])
+                                for m in out_msgs:
+                                    if isinstance(m, AIMessage):
+                                        synthesized_str = extract_text_content(m.content).strip()
+                                        if synthesized_str and not accumulated_text:
+                                            accumulated_text = synthesized_str
+                                            yield {
+                                                "event": "token",
+                                                "data": json.dumps({"delta": synthesized_str, "thread_id": raw_thread_id})
+                                            }
+
+                            # Emit custom validation_result event when validator finishes
+                            if node_name == "validator" and isinstance(node_output, dict):
+                                val_data = node_output.get("validation", {})
+                                if val_data:
+                                    # Phase 3: Push Task Completeness score & critique to Langfuse
+                                    if trace_id:
+                                        LangfuseService.record_validation_score(
+                                            trace_id=trace_id,
+                                            completeness_score=val_data.get("completeness_score", 100.0),
+                                            critique=val_data.get("critique", ""),
+                                            session_id=raw_thread_id,
+                                            issues=val_data.get("issues", []),
+                                        )
+                                    yield {
+                                        "event": "validation_result",
+                                        "data": json.dumps({
+                                            "sufficient": val_data.get("sufficient", True),
+                                            "completeness_score": val_data.get("completeness_score", 100.0 if val_data.get("sufficient", True) else 60.0),
+                                            "confidence": val_data.get("confidence", 1.0),
+                                            "missing_information": val_data.get("missing_information", []),
+                                            "issues": val_data.get("issues", []),
+                                            "critique": val_data.get("critique", ""),
+                                            "thread_id": raw_thread_id,
+                                            "trace_id": trace_id,
+                                        })
+                                    }
+
+                    # 3. LLM streaming token chunks
+                    elif kind == "on_chat_model_stream":
+                        chunk = data.get("chunk")
+                        if chunk and hasattr(chunk, "content") and chunk.content:
+                            text_chunk = extract_text_content(chunk.content)
+                            if text_chunk:
+                                accumulated_text += text_chunk
+                                yield {
+                                    "event": "token",
+                                    "data": json.dumps({"delta": text_chunk, "thread_id": raw_thread_id})
+                                }
+
+                    # 4. Tool calls started by LLM
+                    elif kind == "on_tool_start":
+                        tool_input = data.get("input", {})
+                        tool_run_id = event.get("run_id") or str(uuid.uuid4())[:8]
+                        tool_inputs_by_run_id[tool_run_id] = tool_input
+                        yield {
+                            "event": "tool_start",
+                            "data": json.dumps({
+                                "id": tool_run_id,
+                                "node": "tools",
+                                "tool_name": name,
+                                "input": tool_input,
+                                "thread_id": raw_thread_id,
+                            })
+                        }
+
+                    # 5. Tool execution completed
+                    elif kind == "on_tool_end":
+                        tool_output = data.get("output", "")
+                        tool_run_id = event.get("run_id")
+                        matched_input = tool_inputs_by_run_id.pop(tool_run_id, {}) if tool_run_id else {}
+                        output_text = extract_text_content(getattr(tool_output, "content", tool_output))
+                        streamed_evidence.append({
+                            "tool": name,
+                            "input": matched_input,
                             "output": output_text,
-                            "thread_id": raw_thread_id,
                         })
-                    }
+                        yield {
+                            "event": "tool_end",
+                            "data": json.dumps({
+                                "id": tool_run_id,
+                                "node": "tools",
+                                "tool_name": name,
+                                "output": output_text,
+                                "thread_id": raw_thread_id,
+                            })
+                        }
 
-                    # Save tool call to Supabase if authenticated
-                    if db_run_id:
-                        await ChatRepository.save_tool_call(
-                            run_id=db_run_id,
-                            tool_name=name,
-                            arguments=tool_input if 'tool_input' in locals() else {},
-                            result=output_text[:1000]
-                        )
+                        # Save tool call to Supabase if authenticated
+                        if db_run_id:
+                            await ChatRepository.save_tool_call(
+                                run_id=db_run_id,
+                                tool_name=name,
+                                arguments=matched_input,
+                                result=output_text[:1000]
+                            )
+            except GraphRecursionError:
+                recursion_hit = True
+                print(
+                    f"[AutoFlow API] Recursion limit ({DEFAULT_RECURSION_LIMIT}) reached in /stream; "
+                    "synthesizing graceful fallback from collected evidence."
+                )
 
+            final_chk = chatbot_graph.get_state(config)
+            if recursion_hit and not accumulated_text:
+                fallback_text = await synthesize_recursion_fallback(
+                    research_goal=request.message,
+                    state_values=dict(final_chk.values) if final_chk and final_chk.values else {},
+                    streamed_evidence=streamed_evidence,
+                )
+                accumulated_text = fallback_text
+                yield {
+                    "event": "token",
+                    "data": json.dumps({"delta": fallback_text, "thread_id": raw_thread_id})
+                }
             # Ensure accumulated_text is never empty by reading latest checkpointer state
             if not accumulated_text:
-                final_chk = chatbot_graph.get_state(config)
                 if final_chk and final_chk.values:
                     for m in reversed(final_chk.values.get("messages", [])):
                         if isinstance(m, AIMessage):
@@ -861,11 +933,30 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
             if request.image_data:
                 TierRepository.increment_usage(user_id=user_id, resource="images", amount=1)
 
+            # Prefer untruncated turn evidence stored in LangGraph state, with streamed fallback
+            state_evidence = (
+                list(final_chk.values.get("evidence", []))
+                if final_chk and final_chk.values
+                else []
+            )
+            eval_evidence = state_evidence or streamed_evidence
+
+            # Fire-and-forget asynchronous post-turn evaluation so user stays unblocked
+            EvalService.schedule_background_eval(
+                user_query=request.message,
+                response_text=accumulated_text,
+                evidence_items=eval_evidence,
+                run_id=db_run_id,
+                trace_id=trace_id,
+                session_id=raw_thread_id,
+            )
+
             yield {
                 "event": "done",
                 "data": json.dumps({
                     "status": "completed",
                     "thread_id": raw_thread_id,
+                    "run_id": db_run_id,
                     "trace_id": trace_id,
                     "content": accumulated_text
                 })
@@ -888,3 +979,18 @@ async def stream_chat(request: ChatRequest, user: Dict[str, Any] = Depends(get_o
             clear_active_turn_files()
 
     return EventSourceResponse(event_generator())
+
+
+@router.get(
+    "/runs/{run_id}/evaluation",
+    summary="Get Asynchronous Run Evaluation Metrics",
+    description="Retrieve background evaluation metrics (faithfulness, RAG context relevance/precision, citation accuracy) for a persisted run."
+)
+async def get_run_evaluation(run_id: str, user: Dict[str, Any] = Depends(get_optional_user)):
+    """Fetch stored post-turn evaluation metrics for a specific run ID."""
+    if not user.get("authenticated") or not user.get("user_id"):
+        raise HTTPException(status_code=401, detail="Authentication required to query run evaluations.")
+    record = await EvalRepository.get_evaluation_by_run(run_id=run_id, user_id=user["user_id"])
+    if not record:
+        raise HTTPException(status_code=404, detail="Evaluation not found for this run.")
+    return {"run_id": run_id, "evaluation": record}

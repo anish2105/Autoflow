@@ -30,16 +30,22 @@ flowchart TB
     end
 
     subgraph Orchestration["🧠 Agent Orchestration Tier (LangGraph)"]
-        Graph_Engine["LangGraph StateGraph Engine"]
-        Agent_Node["🤖 Agent Node\n(Decision Maker & Synthesizer)"]
-        Tools_Node["🛠️ Parallel Tool Executor\n(asyncio.gather concurrency)"]
+        Graph_Engine["LangGraph StateGraph Engine\n(recursion_limit=16 + Graceful Fallback)"]
+        Agent_Node["🤖 Agent Node\n(Decision Maker, Synthesizer & Auto Fallback)"]
+        Tools_Node["🛠️ Parallel Tool Executor\n(asyncio.gather + Signature Dedup + Circuit Breaker)"]
         Validator_Node["🛡️ Task Completeness Validator\n(80% Completeness Threshold)"]
         Memory_Saver["💾 MemorySaver Checkpointer\n(Thread-level State Persistence)"]
-        Summarizer["📝 Dynamic Context Condenser\n(Sliding-Window Memory Synthesizer)"]
+        Summarizer["📝 Dynamic Context Condenser\n(5+5 Turns / 5,000 Tokens + memory_facts JSONB)"]
+    end
+
+    subgraph AsyncEval["🔬 Async Post-Turn Evaluation Tier (Non-Blocking)"]
+        Eval_Service["EvalService (asyncio.Semaphore(2))\nCitation Audit + Batched Faithfulness & RAG Judge"]
+        Error_Fmt["Graceful Error Formatter\n(utils/error_formatter.py)"]
+        Terminal_Logger["Plain-ASCII Terminal Logger\n(RAGTerminalLogger)"]
     end
 
     subgraph Storage["💾 Persistence & Vector Tier"]
-        DB_Postgres[("🐘 Supabase PostgreSQL\n(Users, Chats, Runs, Steps, Quotas)")]
+        DB_Postgres[("🐘 Supabase PostgreSQL\n(Users, Chats, Runs, Steps, Evaluations, Quotas)")]
         Vector_Pinecone[("🌲 Pinecone Vector DB\n(Serverless 1536-dim Index)")]
         BM25_Index["🔍 In-Memory BM25 Index\n(Lexical Keyword Matching)"]
     end
@@ -50,15 +56,17 @@ flowchart TB
         Llama_Cloud["🦙 LlamaCloud OCR\n(Fast & Agentic PDF Extraction)"]
         Tavily_API["🔎 Tavily AI Search\n(Live Internet Summaries)"]
         Firecrawl_API["🔥 Firecrawl\n(Web Page & URL Scraping)"]
-        Langfuse_API["🔭 Langfuse Observability\n(Traces, Latency & Evals)"]
+        Langfuse_API["🔭 Langfuse Observability\n(Traces, Sync & Async Eval Scores)"]
     end
 
     %% Client to API Connections
     Client <-->|SSE Stream & REST JSON| API
     API --> Auth_Middleware
+    API --> Error_Fmt
 
-    %% API to Orchestration
+    %% API to Orchestration & Async Eval
     Router_Chat --> Graph_Engine
+    Router_Chat -.->|After SSE done / BackgroundTasks| Eval_Service
     Router_Docs --> Llama_Cloud
     Router_Docs --> Vector_Pinecone
 
@@ -76,18 +84,19 @@ flowchart TB
     Tools_Node --> Vector_Pinecone
     Tools_Node --> BM25_Index
 
-    %% Orchestration to Gemini
+    %% Orchestration & Eval to Gemini
     Agent_Node <--> Gemini_API
     Validator_Node <--> Gemini_API
     Summarizer <--> Gemini_API
+    Eval_Service <--> Gemini_API
 
-    %% Vector to Embeddings
-    Vector_Pinecone <--> Gemini_Embed
-
-    %% Data persistence
+    %% Data persistence & Observability
     API --> DB_Postgres
     Graph_Engine --> DB_Postgres
+    Eval_Service --> DB_Postgres
+    Eval_Service --> Terminal_Logger
     API -.-> Langfuse_API
+    Eval_Service -.-> Langfuse_API
 ```
 
 ---
@@ -118,14 +127,15 @@ The backend is driven by **FastAPI 0.115+** running on **Uvicorn**:
 
 ---
 
-### 2.3 Agent Orchestration Tier (`agent/`)
+### 2.3 Agent Orchestration & Resilience Tier (`agent/`, `services/eval_service.py`)
 Built with **LangGraph 0.2+**:
-- **Unified Decision + Synthesizer Pattern**: Rather than separating decision-making and final answer synthesis into separate nodes, a single `agent` node handles both roles with zero extra latency.
-- **Async Parallel Tool Execution**: When multiple tools are required (e.g., retrieving document chunks and performing web search), all tool calls are executed concurrently using `asyncio.gather()`, capped at 6 concurrent tools to respect rate limits.
-- **Task Completeness Quality Gate**: An autonomous `validator` node evaluates whether the response answers $\ge 80\%$ of multi-part user requests. If deficient, it loops back with structured critique.
-- **Dual Memory Layer**:
-  - **Short-term Memory**: Managed by LangGraph's `MemorySaver` keyed by `thread_id`.
-  - **Long-term Condensed Memory**: A dedicated Gemini summarizer condenses historical turns into structured facts, preserving motives, dates, and entity definitions across hundreds of turns.
+- **Unified Decision + Synthesizer Pattern**: A single `agent` node handles both planning and synthesis with automatic fallback to `gemini-2.5-flash` if a primary/preview model hits geo-restrictions (`FAILED_PRECONDITION`), `NOT_FOUND`, or `503` overload errors.
+- **Guarded Parallel Tool Execution**: Executes up to `6` tools concurrently via `asyncio.gather()`, enforced by **tool signature hashing/deduplication** (blocking intra-batch and cross-iteration repeats), **per-tool failure circuit breakers** (pausing a tool after 2 consecutive errors/empty results), and a **per-turn budget cap** (`12` total tool calls).
+- **Task Completeness Quality Gate & Recursion Recovery**: An autonomous `validator` node evaluates whether the response answers $\ge 80\%$ of multi-part user requests. An explicit `recursion_limit=16` paired with `synthesize_recursion_fallback()` ensures the user still receives a synthesized best-effort response if step caps are hit.
+- **Non-Blocking Post-Turn Async Evaluation (`EvalService`)**: Immediately after SSE `done` closes (unblocking the user), a bounded background worker (`asyncio.Semaphore(2)`) runs deterministic `[p.X]`/`[N]`/URL citation auditing plus a single batched LLM-as-a-Judge audit for **Faithfulness / Hallucination**, **RAG Context Relevance**, and **RAG Context Precision**, persisting scores to Supabase (`run_evaluations`), Langfuse, and plain-ASCII terminal logs.
+- **Dual Memory Layer & Persistent KV Facts**:
+  - **Short-term Memory**: Managed by LangGraph's `MemorySaver` keyed by `thread_id`, hydrated from Supabase on cold starts.
+  - **5+5 / 5,000-Token Compaction & `memory_facts` JSONB**: Token counting via `models/gemini-embedding-2` triggers narrative summarization at the **6th turn** (`>= 5` completed unsummarized turns) or whenever unsummarized history exceeds `5,000` tokens, while extracting structured key-value facts into `public.conversations.memory_facts` (`JSONB`) that stay attached across all turns regardless of compaction.
 
 ---
 
@@ -154,19 +164,21 @@ sequenceDiagram
     participant RAG as RAG Service (Pinecone + BM25)
     participant Validator as Validator Node
     participant DB as Supabase PostgreSQL
+    participant Eval as Async EvalService
+    participant LF as Langfuse
 
     User->>Client: Enter query + Select document
     Client->>FastAPI: POST /api/chat/stream {message, thread_id, selected_file_ids}
     FastAPI->>Auth: Verify JWT Token & Check Quota
     Auth-->>FastAPI: User verified (Tier: King)
-    FastAPI->>Graph: Invoke graph.astream_events(thread_id)
+    FastAPI->>Graph: Invoke graph.astream_events(recursion_limit=16)
 
     Graph->>Client: SSE event: node_start ("agent")
     Graph->>Agent: Evaluate prompt + tools + history
     Agent-->>Graph: Tool Calls: [retrieve_document_context, calculate]
     Graph->>Client: SSE event: tool_start ("retrieve_document_context", "calculate")
 
-    par Parallel Execution
+    par Parallel Execution (with Signature Dedup & Circuit Breaker)
         Tools->>RAG: Hybrid Search (Pinecone dense + BM25 lexical)
         RAG-->>Tools: Grounded document passages [p.1, p.4]
     and
@@ -185,11 +197,18 @@ sequenceDiagram
     Graph->>Client: SSE event: node_start ("validator")
     Graph->>Validator: Validate completeness (Gemini 2.5 Flash)
     Validator-->>Graph: {completeness_score: 95, sufficient: true}
-    Graph->>Client: SSE event: validation_end {score: 95, sufficient: true}
+    Graph->>Client: SSE event: validation_result {score: 95, sufficient: true}
 
-    Graph->>DB: Persist Run, Message, Steps & Tool Calls
-    Graph-->>Client: SSE event: done
-    Client->>User: Display rendered response & active node trace
+    FastAPI->>DB: Persist Run, Message, Steps & Tool Calls
+    FastAPI-->>Eval: Schedule background EvalService task (non-blocking)
+    FastAPI-->>Client: SSE event: done {thread_id, run_id, trace_id}
+    Client->>User: Display rendered response (user immediately unblocked)
+
+    par Background Async Evaluation
+        Eval->>Eval: Audit [p.X] / [N] citations + Batched LLM Judge
+        Eval->>DB: Upsert public.run_evaluations
+        Eval->>LF: Push faithfulness, rag_relevance, rag_precision, citation scores
+    end
 ```
 
 ---
@@ -198,7 +217,11 @@ sequenceDiagram
 
 | Architectural Area | Decision | Rationale |
 | :--- | :--- | :--- |
-| **Agent Orchestration** | LangGraph StateGraph | Enables declarative state machines, cyclical looping, deterministic validation gates, and checkpointing. |
+| **Agent Orchestration** | LangGraph StateGraph (`recursion_limit=16`) | Enables declarative state machines, cyclical looping, deterministic validation gates, and graceful fallback synthesis. |
+| **Loop & Cost Safeguards** | Signature Hashing + Circuit Breakers + Budget Cap | Prevents "one more search" infinite loops by blocking duplicate calls, pausing failing tools after 2 strikes, and capping turn tool calls at 12. |
+| **Memory Compaction** | 5+5 Turns / 5,000 Embedding Tokens + `memory_facts` JSONB | Measures history with `models/gemini-embedding-2`, compacts on turn 6 or >5,000 tokens, and preserves durable KV facts permanently in Supabase. |
+| **Async Evaluation** | Decoupled `EvalService` (`asyncio.Semaphore(2)`) | Audits faithfulness, hallucination, RAG precision/relevance, and citations *after* SSE `done` without inflating user-facing latency. |
+| **LLM Resilience** | `utils/error_formatter.py` + `gemini-2.5-flash` Fallback | Automatically recovers from geo/503/model errors when possible and converts raw GenAI JSON dumps into actionable guidance. |
 | **LLM Provider** | Google Gemini (2.5 Flash / 3.1 Flash-Lite) | Industry-leading 1M+ token context window, multimodal vision support, rapid time-to-first-token (TTFT), and cost efficiency. |
 | **Vector Database** | Pinecone Serverless | Zero-maintenance serverless scalability, sub-50ms vector query latencies, and metadata filtering per user and file. |
 | **Hybrid Search** | Dense Vector + BM25 + RRF | Resolves the vocabulary mismatch problem: dense vectors capture conceptual intent, while BM25 guarantees exact-match keyword hits. |
@@ -213,4 +236,5 @@ sequenceDiagram
 * 📡 **[Full API Reference & Specifications](apis.md)**: Comprehensive REST endpoints, request/response schemas, and SSE event contracts.
 * 💾 **[Database Architecture & Schema](database.md)**: PostgreSQL entity-relationship diagrams, schema tables, and RLS policies.
 * 🌲 **[Vector DB & Hybrid RAG Pipeline](vectordb.md)**: Pinecone indexing, BM25 integration, chunking algorithms, and reranking.
+* 🧠 **[10-Turn Memory Compaction Simulation](memory_simulation_report.md)**: Live transcript & token progression across 5+5 and 5,000-token compaction triggers.
 * ⚙️ **[Configuration & Setup Guide](configuration.md)**: Environment variables, API keys, and deployment runbooks.

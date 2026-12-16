@@ -88,9 +88,11 @@ class AgentState(TypedDict):
     # 7. Step-by-step trace log with operator.add reducer
     execution_steps: Annotated[List[ExecutionStep], operator.add]
 
-    # 8. Persistent conversation summary & condensation tracking
+    # 8. Persistent conversation summary, key-value JSON facts & condensation tracking
     summary: Optional[str]
+    memory_facts: Optional[Dict[str, Any]]
     summarized_message_count: Optional[int]
+    conversation_id: Optional[str]
 
     # 9. Dynamic tool enablement (filtered by user toggle preferences)
     enabled_tools: Optional[List[str]]
@@ -101,4 +103,10 @@ class AgentState(TypedDict):
 
     # 11. Custom workflow configuration (Agent Builder)
     system_prompt_prefix: Optional[str]
+
+    # 12. Turn-scoped loop prevention & circuit breaker state
+    attempted_tool_signatures: List[str]
+    failed_tool_counts: Dict[str, int]
+    disabled_turn_tools: List[str]
+    total_tool_calls: int
 

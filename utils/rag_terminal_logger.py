@@ -556,3 +556,120 @@ class RAGTerminalLogger:
         if output_preview:
             safe_print(f"{GREEN}    • Final Deliverable: \"{_clean_preview(output_preview, 140)}\"{RESET}")
         safe_print(f"{GREEN}    • Status: {status.upper()}{RESET}\n")
+
+    @classmethod
+    def log_async_evaluation(
+        cls,
+        run_id: Optional[str],
+        trace_id: Optional[str],
+        status: str,
+        faithfulness_score: Optional[float],
+        rag_context_relevance_score: Optional[float],
+        rag_context_precision_score: Optional[float],
+        citation_accuracy_score: Optional[float],
+        hallucination_detected: bool,
+        unsupported_claims: List[str],
+        citation_mismatches: List[str],
+        chunk_relevance_breakdown: List[Dict[str, Any]],
+        tools_audited: List[str],
+        judge_model: str,
+        critique: str,
+        langfuse_scores_pushed: int,
+        db_saved: bool,
+        eval_latency_ms: float,
+    ):
+        """Logs post-turn asynchronous evaluation results in plain ASCII (no emojis)."""
+        has_citation_issue = (
+            citation_accuracy_score is not None and citation_accuracy_score < 80.0
+        ) or bool(citation_mismatches)
+        has_low_score = any(
+            s is not None and s < 80.0
+            for s in (
+                faithfulness_score,
+                rag_context_relevance_score,
+                rag_context_precision_score,
+                citation_accuracy_score,
+            )
+        )
+
+        if hallucination_detected or status == "failed":
+            color = RED
+            badge = "[FAIL]"
+        elif has_citation_issue or has_low_score or status == "skipped":
+            color = YELLOW
+            badge = "[SKIP]" if status == "skipped" else "[WARN]"
+        else:
+            color = GREEN
+            badge = "[OK]"
+
+        run_label = (run_id[:8] + "...") if run_id else "guest/no-db"
+        trace_label = (trace_id[:8] + "...") if trace_id else "none"
+        tools_label = ", ".join(tools_audited) if tools_audited else "none"
+
+        cls.print_banner(
+            f"[ASYNC BACKGROUND EVALUATION] {badge} {status.upper()} | Run: {run_label} | Trace: {trace_label}",
+            f"Judge: {judge_model or 'deterministic'} | Eval Latency: {eval_latency_ms:.0f}ms | Tools: {tools_label}",
+            color=color,
+        )
+
+        def _fmt_score(val: Optional[float], note: str = "") -> str:
+            if val is None:
+                return f"{DIM}SKIPPED{RESET}" + (f" ({note})" if note else "")
+            tag = "[OK]" if val >= 80.0 else "[LOW]"
+            score_color = GREEN if val >= 80.0 else (YELLOW if val >= 50.0 else RED)
+            suffix = f" ({note})" if note else ""
+            return f"{score_color}{val:.1f}% {tag}{RESET}{suffix}"
+
+        faith_note = (
+            f"HALLUCINATION FLAGGED: {len(unsupported_claims)} unsupported claim(s)"
+            if hallucination_detected
+            else f"{len(unsupported_claims)} unsupported claim(s)"
+        )
+        cite_note = (
+            f"{len(citation_mismatches)} mismatch(es)"
+            if citation_mismatches
+            else "verified against retrieved evidence"
+        )
+
+        safe_print(f"{color}|-- Faithfulness / Groundedness : {RESET}{_fmt_score(faithfulness_score, faith_note)}")
+        safe_print(f"{color}|-- RAG Context Relevance       : {RESET}{_fmt_score(rag_context_relevance_score)}")
+        safe_print(f"{color}|-- RAG Context Precision       : {RESET}{_fmt_score(rag_context_precision_score)}")
+        safe_print(
+            f"{color}|-- Citation Accuracy           : {RESET}"
+            f"{_fmt_score(citation_accuracy_score, cite_note if citation_accuracy_score is not None else '')}"
+        )
+
+        if unsupported_claims:
+            safe_print(f"{RED}|-- Unsupported Claims ({len(unsupported_claims)}):{RESET}")
+            for idx, claim in enumerate(unsupported_claims, start=1):
+                safe_print(f"{RED}|   [{idx}] {_clean_preview(str(claim), 180)}{RESET}")
+
+        if citation_mismatches:
+            safe_print(f"{YELLOW}|-- Citation Mismatches ({len(citation_mismatches)}):{RESET}")
+            for idx, mismatch in enumerate(citation_mismatches, start=1):
+                safe_print(f"{YELLOW}|   [{idx}] {_clean_preview(str(mismatch), 180)}{RESET}")
+
+        if chunk_relevance_breakdown:
+            safe_print(f"{CYAN}|-- Retrieved Source Precision Breakdown ({len(chunk_relevance_breakdown)}):{RESET}")
+            for item in chunk_relevance_breakdown[:6]:
+                src = item.get("source", "Source")
+                is_rel = bool(item.get("relevant", False))
+                verdict = f"{GREEN}RELEVANT{RESET}" if is_rel else f"{YELLOW}NOISE{RESET}"
+                reason = _clean_preview(str(item.get("reason", "")), 100)
+                safe_print(f"{CYAN}|   * {src}: {verdict} - {reason}{RESET}")
+
+        if critique:
+            safe_print(f"{color}|-- Judge Critique              : {RESET}{_clean_preview(critique, 220)}")
+
+        lf_status = (
+            f"{GREEN}Pushed {langfuse_scores_pushed} score(s) to trace {trace_label} [OK]{RESET}"
+            if langfuse_scores_pushed > 0
+            else f"{DIM}SKIPPED (Langfuse disabled or no trace_id){RESET}"
+        )
+        db_status = (
+            f"{GREEN}Saved to public.run_evaluations [OK]{RESET}"
+            if db_saved
+            else f"{DIM}SKIPPED (no authenticated run_id){RESET}"
+        )
+        safe_print(f"{color}|-- Langfuse Sync               : {RESET}{lf_status}")
+        safe_print(f"{color}`-- Supabase DB                 : {RESET}{db_status}\n")

@@ -70,11 +70,11 @@ data: {"delta": "the total amount after 15% tax is $2,760."}
 event: node_start
 data: {"node": "validator", "timestamp": "2026-11-26T23:50:02Z"}
 
-event: validation_end
-data: {"completeness_score": 95.0, "sufficient": true, "critique": "All tasks answered."}
+event: validation_result
+data: {"completeness_score": 95.0, "sufficient": true, "critique": "All tasks answered.", "trace_id": "4b9d2e11..."}
 
 event: done
-data: {"thread_id": "session-uuid-1234", "status": "completed"}
+data: {"status": "completed", "thread_id": "session-uuid-1234", "run_id": "run-uuid-9876", "trace_id": "4b9d2e11...", "content": "..."}
 ```
 
 ---
@@ -114,7 +114,10 @@ Executes the workflow synchronously, blocking until complete and returning the f
 | `DELETE` | `/api/chat/conversations/{conversation_id}` | Delete a conversation and cascade remove its messages and runs. |
 | `GET` | `/api/chat/threads/{thread_id}/history` | Retrieve in-memory state from the `MemorySaver` checkpointer. |
 | `DELETE` | `/api/chat/threads/{thread_id}` | Reset in-memory checkpointer state for a thread. |
+| `GET` | `/api/chat/runs/{run_id}/evaluation` | Retrieve asynchronous post-turn evaluation metrics (`faithfulness_score`, `rag_context_relevance_score`, `rag_context_precision_score`, `citation_accuracy_score`). |
 | `POST` | `/api/chat/feedback` | Submit user feedback (thumbs up/down, rating, notes) on an execution run. |
+
+> **Cold-Start Memory Hydration (`008_conversation_memory_facts.sql`)**: When resuming an existing `conversation_id`, `/api/chat/stream` and `/api/chat/invoke` automatically hydrate `summary` (`memory_summary`), `memory_facts` (persistent JSONB key-value store), and `summarized_message_count` from `public.conversations` into `AgentState` if the in-memory checkpointer is empty.
 
 ---
 

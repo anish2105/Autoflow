@@ -53,32 +53,37 @@ Unlike conventional static chatbots, AutoFlow combines **autonomous multi-agent 
 
 ```mermaid
 flowchart TD
-    START([__start__\nUser Input Ingestion]) --> Agent[agent\nDecision Maker & Synthesizer\nGemini 2.5 / 3.1 Flash]
+    START([__start__\nUser Input Ingestion]) --> Agent[agent\nDecision Maker, Synthesizer & Auto Fallback\nGemini 2.5 / 3.1 Flash]
 
-    Agent -->|1 or more Tool Calls| Tools[tools\nParallel Tool Executor\nasyncio.gather]
+    Agent -->|1 or more Tool Calls\nWithin Budget <= 12| Tools[tools\nParallel Tool Executor\nasyncio.gather + Signature Dedup + Circuit Breaker]
     Tools -->|ToolMessage Output| Agent
 
-    Agent -->|No Tool Calls\nStructured Response| Validator[validator\nTask Completeness Quality Gate\nGemini 2.5 Flash]
+    Agent -->|No Tool Calls or Budget Cap| Validator[validator\nTask Completeness Quality Gate\nGemini 2.5 Flash]
 
     Validator -->|Incomplete & iters < max| Agent
-    Validator -->|Sufficient: Completeness >= 80% OR Max Iterations| END([__end__\nPersist State & Checkpoint])
+    Validator -->|Sufficient: Completeness >= 80% OR Max Iterations| END([__end__\nPersist State & SSE done])
+    END -.->|Non-Blocking Background| AsyncEval[EvalService\nFaithfulness, RAG Relevance/Precision & Citations]
 
-    subgraph Data_Storage["💾 Storage & Vector Pipeline"]
-        Postgres[("🐘 Supabase PostgreSQL\nUsers, Messages, Runs, Steps")]
+    subgraph Data_Storage["💾 Storage & Observability"]
+        Postgres[("🐘 Supabase PostgreSQL\nRuns, Steps & run_evaluations")]
         Pinecone[("🌲 Pinecone Vector DB\n1536-dim Serverless Index")]
         BM25["🔍 BM25 Lexical Search\nExact Keyword Matching"]
+        Langfuse["🔭 Langfuse\nTraces + Sync & Async Scores"]
     end
 
     Tools <--> Pinecone
     Tools <--> BM25
     Agent -.-> Postgres
     Validator -.-> Postgres
+    AsyncEval -.-> Postgres
+    AsyncEval -.-> Langfuse
 
     style START fill:#10b981,stroke:#059669,stroke-width:2px,color:#fff
     style Agent fill:#6366f1,stroke:#4f46e5,stroke-width:2px,color:#fff
     style Tools fill:#ec4899,stroke:#db2777,stroke-width:2px,color:#fff
     style Validator fill:#f59e0b,stroke:#d97706,stroke-width:2px,color:#fff
     style END fill:#10b981,stroke:#059669,stroke-width:2px,color:#fff
+    style AsyncEval fill:#0ea5e9,stroke:#0284c7,stroke-width:2px,color:#fff
 ```
 
 ---
@@ -101,12 +106,12 @@ Explore the in-depth technical documentation covering every tier of the AutoFlow
 
 ## ✨ Key Features
 
-- 🧠 **LangGraph Cyclical State Machine**: Stateful graph execution with conditional branch routing and automated task completeness loops.
-- ⚡ **Parallel Tool Dispatcher**: Executes up to 6 tools concurrently via Python's `asyncio.gather()` in milliseconds.
-- 🛡️ **Task Completeness Quality Gate**: Dedicated validator evaluating whether the assistant answered $\ge 80\%$ of multi-part user requests before terminating.
+- 🧠 **LangGraph Cyclical State Machine**: Stateful graph execution with conditional branch routing, `recursion_limit=16` + graceful fallback synthesis, and automated task completeness loops.
+- ⚡ **Guarded Parallel Tool Dispatcher**: Executes up to 6 tools concurrently via `asyncio.gather()`, protected by tool signature deduplication, per-tool failure circuit breakers, and a 12-call per-turn budget.
+- 🛡️ **Dual Quality Verification (Sync + Async)**: Synchronous completeness validator ($\ge 80\%$ threshold) paired with non-blocking background evaluation (`EvalService`) auditing Faithfulness/Hallucination, RAG Context Relevance & Precision, and `[p.X]`/`[N]` citation accuracy in Supabase + Langfuse.
 - 🌲 **Hybrid Document RAG**: Fuses Pinecone dense vector search with BM25 lexical ranking using Reciprocal Rank Fusion (RRF) and Cross-Encoder reranking.
 - 🦙 **LlamaCloud OCR Engine**: Dual parsing modes (**Fast** for simple PDFs; **Agentic** for complex multi-column documents with tables, charts, and diagrams).
-- 💾 **Dual-Tier Memory**: In-memory `MemorySaver` thread checkpointer paired with an autonomous Gemini summarizer to condense long-running chat sessions without context loss.
+- 💾 **Dual-Tier 5+5 / 5,000-Token Memory**: In-memory `MemorySaver` thread checkpointer paired with dual-trigger compaction (turn 6 or `> 5,000` `models/gemini-embedding-2` tokens) and persistent `memory_facts` JSONB in Supabase that remains attached across compaction cycles.
 - 📊 **Multi-Format Document Exporters**: Generate and download formatted **PDFs** (with justified typography and tables), **Excel** spreadsheets, **Word** (.docx) files, and **TXT** transcripts.
 - 🔐 **Enterprise RBAC & Quotas**: Four user tiers (**Pleasant**, **Jack**, **King**, **Ace**) with daily message quotas, document storage limits, and an Ace Super Admin Dashboard.
 - 🎨 **Visual Node Visualizer**: Live topological diagram illuminating executing nodes, tracking execution latencies, and logging full payload telemetry.
@@ -186,6 +191,8 @@ Open your **Supabase Project Dashboard** $\rightarrow$ **SQL Editor**, and run t
 - `004_document_content_hash.sql`
 - `005_user_roles_and_quotas.sql`
 - `006_user_workflows.sql`
+- `007_run_evaluations.sql`
+- `008_conversation_memory_facts.sql`
 
 ### 5. Install Dependencies & Build Frontend
 ```bash
@@ -230,6 +237,7 @@ Open **[http://localhost:5173](http://localhost:5173)** (Vite proxies all `/api`
 | `POST` | `/api/chat/stream` | Server-Sent Events (SSE) streaming tokens, tool events, and node state transitions. |
 | `POST` | `/api/chat/invoke` | Synchronous REST invocation returning complete state and steps. |
 | `GET` | `/api/chat/conversations` | Lists persistent conversation sessions for the authenticated user. |
+| `GET` | `/api/chat/runs/{run_id}/evaluation` | Retrieves background async evaluation scores for a run. |
 | `POST` | `/api/documents/upload` | Ingests PDFs/images via LlamaCloud OCR and indexes embeddings to Pinecone. |
 | `GET` | `/api/documents` | Lists digitized documents and vector indexing statuses. |
 | `POST` | `/api/exports/generate` | Generates downloadable PDF, Excel, Word, or TXT chat transcripts. |
@@ -275,7 +283,8 @@ AutoFlow_V1/
 │   ├── apis.md               # Complete REST & SSE API specification
 │   ├── database.md           # Supabase PostgreSQL schema, ERD & RLS
 │   ├── vectordb.md           # Pinecone hybrid search, BM25 & chunking
-│   └── configuration.md      # Configuration guide & API key walkthroughs
+│   ├── configuration.md      # Configuration guide & API key walkthroughs
+│   └── memory_simulation_report.md # 10-turn 5+5 & 5,000-token compaction report
 │
 ├── agent/                    # 🧠 LangGraph State Graph & Nodes
 │   ├── state.py              # AgentState TypedDict & message extractors
@@ -294,12 +303,13 @@ AutoFlow_V1/
 │
 ├── services/                 # ⚙️ Core Application Services
 │   ├── rag_service.py        # Pinecone vector indexing & RRF hybrid retrieval
+│   ├── eval_service.py       # Non-blocking async Faithfulness, RAG & Citation evaluation
 │   ├── llama_ocr_service.py  # LlamaCloud Fast & Agentic OCR parsing
 │   ├── docx_service.py       # Word document parsing & formatting
 │   └── langfuse_service.py   # Telemetry & trace evaluation
 │
 ├── routers/                  # 📡 FastAPI Routers
-│   ├── chat.py               # SSE streaming & conversation management
+│   ├── chat.py               # SSE streaming, conversation management & run evals
 │   ├── documents.py          # Document upload, OCR & Pinecone indexing
 │   ├── export.py             # Export generation & binary downloads
 │   ├── graph.py              # Node topology schema & server config
@@ -313,12 +323,23 @@ AutoFlow_V1/
 │
 ├── db/                       # 💾 Database Repositories
 │   ├── chat_repository.py    # Conversations, messages, and runs CRUD
+│   ├── eval_repository.py    # Async run_evaluations persistence
 │   ├── document_repository.py# User documents & parsed pages CRUD
 │   ├── tier_repository.py    # Quota meters & upgrade requests
 │   └── workflow_repository.py# Custom workflows persistence
 │
+├── utils/                    # 🧰 Shared Utilities & Logging
+│   ├── error_formatter.py    # Nested LLM/API exception parsing & user-friendly formatting
+│   └── rag_terminal_logger.py# Plain-ASCII & ANSI terminal pipeline inspection
+│
 ├── supabase/                 # 🐘 Supabase Database Migrations
-│   └── migrations/           # 001_initial_schema.sql to 006_user_workflows.sql
+│   └── migrations/           # 001_initial_schema.sql to 008_conversation_memory_facts.sql
+│
+├── tests/                    # 🧪 Backend Unit Tests
+│   ├── test_error_handling.py# Error parser & model fallback tests
+│   ├── test_eval_service.py  # Citation audit & async eval tests
+│   ├── test_graph_loop_guards.py # Signature dedup, circuit breaker & budget tests
+│   └── test_memory_management.py # 5+5 / 5,000-token compaction & KV memory tests
 │
 └── frontend/                 # 🖥️ React 18 + TypeScript + Vite 6 UI
     ├── src/

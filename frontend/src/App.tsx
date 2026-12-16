@@ -1167,6 +1167,10 @@ export const App: React.FC = () => {
           setIsStreaming(false);
           setActiveNode(null);
           setActiveTool(null);
+          const formattedErr =
+            err.startsWith('⚠️') || err.startsWith('**')
+              ? err
+              : `**Execution Error:** ${err}`;
           setSessions(prev =>
             prev.map(s =>
               s.id === activeSession.id
@@ -1176,9 +1180,10 @@ export const App: React.FC = () => {
                       m.id === assistantPlaceholderId
                         ? {
                             ...m,
-                            content: m.content
-                              ? `${m.content}\n\n⚠️ **Execution Error:** ${err}`
-                              : `⚠️ **Execution Error:** ${err}`,
+                            content:
+                              m.content && !m.content.startsWith('⚡ **Parsing & indexing')
+                                ? `${m.content}\n\n---\n\n⚠️ ${formattedErr}`
+                                : `⚠️ ${formattedErr}`,
                             isStreaming: false,
                           }
                         : m

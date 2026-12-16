@@ -14,7 +14,8 @@ public.users (Public Profiles synced with Supabase auth.users)
 │   ├── public.messages (Chronological User & Assistant Messages)
 │   ├── public.runs (Workflow Executions triggered per turn)
 │   │   ├── public.execution_steps (LangGraph Node Visits: agent, tools, validator)
-│   │   └── public.tool_calls (First-Class Tool Invocations: web_search, calculate, etc.)
+│   │   ├── public.tool_calls (First-Class Tool Invocations: web_search, calculate, etc.)
+│   │   └── public.run_evaluations (Async Post-Turn Faithfulness, RAG & Citation Audits)
 │   └── public.chat_exports (Generated PDF, Excel, DOCX, & TXT Exports)
 │
 ├── public.user_documents (Digitized PDFs, Images, DOCX files)
@@ -42,6 +43,7 @@ erDiagram
     MESSAGES ||--o| RUNS : "initiates (optional)"
     RUNS ||--o{ EXECUTION_STEPS : logs
     RUNS ||--o{ TOOL_CALLS : executes
+    RUNS ||--o| RUN_EVALUATIONS : evaluates
     EXECUTION_STEPS ||--o{ TOOL_CALLS : records
 
     USERS {
@@ -62,6 +64,9 @@ erDiagram
         uuid id PK
         uuid user_id FK
         string title
+        text memory_summary
+        jsonb memory_facts
+        integer summarized_message_count
         timestamptz created_at
         timestamptz updated_at
     }
@@ -169,6 +174,27 @@ erDiagram
         text reason
         string status
         uuid reviewed_by FK
+        timestamptz created_at
+    }
+
+    RUN_EVALUATIONS {
+        uuid id PK
+        uuid run_id UK,FK
+        string trace_id
+        string status
+        double faithfulness_score
+        double rag_context_relevance_score
+        double rag_context_precision_score
+        double citation_accuracy_score
+        boolean hallucination_detected
+        jsonb unsupported_claims
+        jsonb citation_mismatches
+        jsonb chunk_relevance_breakdown
+        jsonb tools_audited
+        text critique
+        string judge_model
+        integer eval_latency_ms
+        boolean langfuse_synced
         timestamptz created_at
     }
 ```
@@ -300,6 +326,35 @@ CREATE INDEX idx_user_documents_hash ON public.user_documents(user_id, content_h
 
 ---
 
+### 3.5 `public.run_evaluations`
+Stores asynchronous post-turn LLM evaluation metrics (faithfulness/hallucination, RAG context relevance & precision, and deterministic citation accuracy) linked 1:1 with `public.runs`:
+
+```sql
+CREATE TABLE public.run_evaluations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    run_id UUID NOT NULL UNIQUE REFERENCES public.runs(id) ON DELETE CASCADE,
+    trace_id VARCHAR(128),
+    status VARCHAR(30) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'skipped', 'failed')),
+    faithfulness_score DOUBLE PRECISION,
+    rag_context_relevance_score DOUBLE PRECISION,
+    rag_context_precision_score DOUBLE PRECISION,
+    citation_accuracy_score DOUBLE PRECISION,
+    hallucination_detected BOOLEAN NOT NULL DEFAULT false,
+    unsupported_claims JSONB NOT NULL DEFAULT '[]'::jsonb,
+    citation_mismatches JSONB NOT NULL DEFAULT '[]'::jsonb,
+    chunk_relevance_breakdown JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tools_audited JSONB NOT NULL DEFAULT '[]'::jsonb,
+    critique TEXT DEFAULT '',
+    judge_model VARCHAR(100) DEFAULT '',
+    eval_latency_ms INTEGER,
+    langfuse_synced BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+---
+
 ## 4. Row-Level Security (RLS) & Multi-Tenant Isolation
 
 Supabase PostgreSQL Row-Level Security guarantees that authenticated users can only query and mutate their own data:
@@ -346,6 +401,8 @@ All schema changes are versioned and stored in `supabase/migrations/`:
 | `004_document_content_hash.sql` | `1.2.1` | Added `content_hash` column and indexes for instant SHA-256 deduplication. |
 | `005_user_roles_and_quotas.sql` | `1.3.0` | Added user tiers (`pleasant`, `jack`, `king`, `ace`), `user_usage`, `upgrade_requests`, and Ace auto-provisioning triggers. |
 | `006_user_workflows.sql` | `1.4.0` | Added `user_workflows` table for custom workflow definitions and canvas schemas. |
+| `007_run_evaluations.sql` | `1.5.0` | Added `run_evaluations` table for async post-turn faithfulness, RAG context relevance/precision, and citation audits. |
+| `008_conversation_memory_facts.sql` | `1.6.0` | Added `memory_summary`, `memory_facts` (JSONB key-value durable facts), and `summarized_message_count` to `public.conversations`. |
 
 ---
 

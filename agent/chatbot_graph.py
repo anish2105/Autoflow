@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -9,9 +10,10 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 
 from config import settings
+from db.chat_repository import ChatRepository
 from llm.gemini import get_gemini_llm
 from tools import ALL_TOOLS
-from tools.rag_retrieval_tool import set_active_turn_files
+from tools.rag_retrieval_tool import get_active_turn_files, set_active_turn_files
 from agent.state import AgentState, ExecutionStep, ValidationResult, extract_text_content
 from utils.rag_terminal_logger import RAGTerminalLogger
 
@@ -20,6 +22,13 @@ TOOL_MAP = {t.name: t for t in ALL_TOOLS}
 
 # Maximum parallel tools allowed per single turn to avoid quota explosion
 MAX_PARALLEL_TOOLS_PER_TURN = 6
+# Hard per-turn cap across all loop iterations to prevent runaway tool spend
+MAX_TOOL_CALLS_PER_TURN = 12
+# Trip per-tool circuit breaker after N consecutive failures or empty results in a turn
+MAX_CONSECUTIVE_TOOL_FAILURES = 2
+# 5 + 5 sliding window & 5,000 embedding-token compaction limits
+MEMORY_TURN_WINDOW = 5
+MEMORY_TOKEN_LIMIT = 5000
 
 AVAILABLE_TOOL_DESCRIPTIONS = {
     "retrieve_document_context": (
@@ -123,55 +132,111 @@ memory_checkpointer = MemorySaver()
 
 
 # ==============================================================================
-# Persistent Conversation Memory & Summarization Prompt
+# Persistent Conversation Memory, Key-Value JSON Extraction & Summarization
 # ==============================================================================
 SUMMARIZER_SYSTEM_PROMPT = (
-    "You are an expert conversation memory synthesizer and state condenser.\n"
-    "Your objective is to produce a dense, high-retention summary of the conversation history provided.\n\n"
+    "You are an expert conversation memory synthesizer and structured fact extractor.\n"
+    "Your objective is to produce BOTH:\n"
+    "1. A concise, high-retention narrative summary (`narrative_summary`) of the conversation turns.\n"
+    "2. A structured key-value JSON dictionary (`key_value_facts`) storing critical durable facts "
+    "that must remain permanently attached to the session regardless of token compaction.\n\n"
     "CRITICAL PRESERVATION RULES:\n"
-    "1. Main Motive & Intent: Explicitly preserve the user's primary objectives, overarching intentions, and desired outputs.\n"
-    "2. Important Names & Entities: Preserve all names of individuals, projects, tools, services, files, and organizations.\n"
-    "3. Dates & Timelines: Retain all dates, deadlines, timestamps, schedules, and milestones mentioned.\n"
-    "4. Key Facts, Metrics & Decisions: Document all definitive numbers, configurations, user preferences, code decisions, and solutions reached.\n"
-    "5. Persistence Across Multiple Summarizations: This summary will be condensed repeatedly across long conversations. "
-    "You MUST preserve and carry forward all vital background facts, motives, names, and dates from any previous summary. "
-    "Never drop older critical context when integrating newer messages.\n\n"
-    "Format the summary cleanly in structured bullet points for maximum clarity and fast retrieval by the AI agent."
+    "- Extract `snake_case` key-value pairs for user names/roles, project/service names, budgets, "
+    "exact numbers/metrics, deadlines/dates, tech stack/model selections, constraints, and explicit preferences.\n"
+    "- Preserve and carry forward vital facts from any prior summary and prior key_value_facts.\n"
+    "- Omit empty, null, or placeholder values (do not output 'unknown' or 'N/A').\n\n"
+    "Respond ONLY with valid JSON matching this exact schema:\n"
+    "{\n"
+    '  "narrative_summary": "- bullet-point synthesis of goals, context, and conclusions...",\n'
+    '  "key_value_facts": {\n'
+    '    "example_key": "exact durable value"\n'
+    "  }\n"
+    "}"
 )
+
+_IGNORED_FACT_VALUES = {"", "none", "null", "n/a", "na", "unknown", "not specified", "unspecified"}
+
+
+def _message_text_for_tokens(content: Any) -> str:
+    """Extract text for embedding token counting, replacing inline base64 image payloads."""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "image_url":
+                parts.append("[image attachment]")
+            else:
+                parts.append(extract_text_content(item))
+        return "\n".join(p for p in parts if p)
+    return extract_text_content(content)
 
 
 def count_message_tokens(messages: Sequence[BaseMessage], llm=None) -> int:
-    """Accurately count token count of messages using Gemini's tokenizer with character fallback."""
+    """
+    Count tokens of messages using the configured Google Gemini embedding model
+    (`settings.EMBEDDING_MODEL`) via `google.genai`, with graceful offline fallback.
+    """
     if not messages:
         return 0
+    combined_text = "\n".join(_message_text_for_tokens(m.content) for m in messages).strip()
+    if not combined_text:
+        return 0
+
     try:
-        combined_text = "\n".join(extract_text_content(m.content) for m in messages)
+        if settings.GEMINI_API_KEY:
+            from google import genai
+
+            client = genai.Client(api_key=settings.GEMINI_API_KEY)
+            resp = client.models.count_tokens(
+                model=settings.EMBEDDING_MODEL,
+                contents=combined_text,
+            )
+            total = getattr(resp, "total_tokens", None)
+            if total is not None:
+                return int(total)
+    except Exception:
+        pass
+
+    try:
         if llm and hasattr(llm, "get_num_tokens"):
             return int(llm.get_num_tokens(combined_text))
-        return max(1, len(combined_text) // 4)
     except Exception:
-        total_chars = sum(len(extract_text_content(m.content)) for m in messages)
-        return max(1, total_chars // 4)
+        pass
+
+    return max(1, len(combined_text) // 4)
+
+
+async def count_message_tokens_async(messages: Sequence[BaseMessage], llm=None) -> int:
+    """Non-blocking async wrapper for embedding-model token counting."""
+    return await asyncio.to_thread(count_message_tokens, messages, llm)
 
 
 def extract_clean_conversation_history(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
     """
     Extracts clean conversation turns (User Input and AI Agent Final Response only).
-    Excludes intermediate ToolMessages and raw tool-call AIMessages from past history.
+    Excludes intermediate ToolMessages and strips bulky base64 images from completed turns.
     """
     clean_history: List[BaseMessage] = []
     for m in messages:
         if isinstance(m, HumanMessage):
-            clean_history.append(m)
+            if isinstance(m.content, list):
+                text_parts = []
+                had_image = False
+                for item in m.content:
+                    if isinstance(item, dict) and item.get("type") == "image_url":
+                        had_image = True
+                    else:
+                        txt = extract_text_content(item).strip()
+                        if txt:
+                            text_parts.append(txt)
+                if had_image:
+                    text_parts.append("[Image uploaded and analyzed in earlier turn]")
+                clean_history.append(HumanMessage(content="\n".join(text_parts)))
+            else:
+                clean_history.append(m)
         elif isinstance(m, AIMessage):
-            # Only include assistant messages that contain final text content (not pure tool calls)
             text = extract_text_content(m.content).strip()
-            if text and not getattr(m, "tool_calls", None):
+            if text:
                 clean_history.append(AIMessage(content=text))
-            elif text and getattr(m, "tool_calls", None):
-                # If an assistant message contains text alongside tool calls, retain only the text
-                clean_history.append(AIMessage(content=text))
-        # Skip ToolMessages entirely from past history!
     return clean_history
 
 
@@ -191,121 +256,232 @@ def format_messages_for_summary(messages: Sequence[BaseMessage]) -> str:
     return "\n\n".join(lines)
 
 
+def _merge_memory_facts(
+    existing_facts: Optional[Dict[str, Any]],
+    new_facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Deterministically merge key-value facts, preserving older keys against empty/placeholder overwrites."""
+    merged: Dict[str, Any] = dict(existing_facts) if isinstance(existing_facts, dict) else {}
+    if not isinstance(new_facts, dict):
+        return merged
+
+    for raw_k, raw_v in new_facts.items():
+        key = re.sub(r"[^a-z0-9_]+", "_", str(raw_k).strip().lower()).strip("_")
+        if not key or raw_v is None:
+            continue
+        if isinstance(raw_v, (list, dict)):
+            if not raw_v:
+                continue
+            val = raw_v
+        else:
+            val_str = str(raw_v).strip()
+            if val_str.lower() in _IGNORED_FACT_VALUES:
+                continue
+            val = raw_v if isinstance(raw_v, (bool, int, float)) else val_str
+        merged[key] = val
+    return merged
+
+
+def _parse_memory_summary_response(raw_text: str) -> tuple[str, Dict[str, Any]]:
+    """Parse structured JSON summary + key_value_facts with graceful plain-text fallback."""
+    cleaned = (raw_text or "").strip()
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json", maxsplit=1)[1].split("```", maxsplit=1)[0].strip()
+    elif "```" in cleaned:
+        cleaned = cleaned.split("```", maxsplit=1)[1].split("```", maxsplit=1)[0].strip()
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            narrative = str(parsed.get("narrative_summary") or parsed.get("summary") or "").strip()
+            facts = parsed.get("key_value_facts") or parsed.get("facts") or {}
+            return narrative, (facts if isinstance(facts, dict) else {})
+    except Exception:
+        pass
+    return (raw_text or "").strip(), {}
+
+
 async def manage_conversation_memory(
     messages: Sequence[BaseMessage],
     existing_summary: Optional[str] = None,
+    existing_facts: Optional[Dict[str, Any]] = None,
     summarized_count: Optional[int] = 0,
     llm=None,
-) -> tuple[Optional[str], List[BaseMessage], int]:
+    conversation_id: Optional[str] = None,
+) -> tuple[Optional[str], Dict[str, Any], List[BaseMessage], int, Dict[str, Any]]:
     """
-    Manages chat history context and sliding-window conversation summarization:
-    - Token/character counts are removed. Driven purely by completed user conversation turns.
-    - Past conversation history in context contains ONLY User Inputs and AI Agent final outputs
-      (intermediate ToolMessages and raw tool calls are omitted from past history).
-    - Window Rules:
-      * Up to 10 completed conversations remain directly in history.
-      * At the 11th user input: summarizes the first 5 conversations (1-5), retains the next 5 (6-10),
-        plus the 11th active turn.
-      * Every 5 conversations thereafter (16th, 21st, 26th...):
-        Summarizes the oldest 5 unsummarized turns, merges with prior summary,
-        and retains the latest 5 completed turns + active turn in context.
-    - Active Turn Invariant: The active turn starting at messages[current_turn_start:] is never modified
-      or partially sliced, preserving active tool calls and results during current turn execution.
+    Manages chat history with a 5 + 5 sliding window AND 5,000-token embedding compaction:
+    - Counts completed unsummarized history tokens using `settings.EMBEDDING_MODEL`.
+    - Triggers summarization whenever EITHER:
+      1. Turn window reached (`num_unsummarized >= 5`, i.e., on the 6th turn summarize turns 1-5;
+         then turns 6-10 form the next 5-turn block, summarizing on the 11th turn, etc.), OR
+      2. Token budget exceeded (`history_tokens > 5000` across completed unsummarized turns/responses).
+    - Extracts BOTH a rolling `summary` and a structured `memory_facts` key-value JSON dictionary
+      persisted to Supabase `public.conversations` and always appended irrespective of the 5k limit.
+    - Active Turn Invariant: `messages[current_turn_start:]` is never modified or sliced.
     """
-    total_messages = len(messages)
     summarized_count = summarized_count or 0
+    current_facts: Dict[str, Any] = dict(existing_facts) if isinstance(existing_facts, dict) else {}
 
-    # Identify all user input message indices (HumanMessage)
     user_indices = [idx for idx, m in enumerate(messages) if isinstance(m, HumanMessage)]
     total_user_inputs = len(user_indices)
 
     if not user_indices:
-        return existing_summary, list(messages), summarized_count
+        return (
+            existing_summary,
+            current_facts,
+            list(messages),
+            summarized_count,
+            {"trigger_reason": "none", "history_tokens": 0, "unsummarized_turns": 0, "summarized_turns": 0},
+        )
 
-    # The current active turn begins at the latest HumanMessage
     current_turn_start = user_indices[-1]
-
-    # Completed user inputs before the current active turn
     completed_user_indices = user_indices[:-1]
-
-    # Unsummarized completed user turns that have occurred since the last summary cutoff
     unsummarized_completed = [idx for idx in completed_user_indices if idx >= summarized_count]
     num_unsummarized = len(unsummarized_completed)
 
-    # 1. Trigger Check:
-    # Up to 10 completed conversations remain directly in history.
-    # Summarization is triggered only once 10 unsummarized completed turns have accumulated
-    # (i.e. at 11th user input, 16th user input, 21st user input, etc.)
-    if num_unsummarized < 10:
-        # No summarization needed yet.
-        # Clean past completed messages (User and AI only, no ToolMessages)
-        clean_past = extract_clean_conversation_history(messages[summarized_count:current_turn_start])
-        # Retain full active turn (including any active tool calls/results for current execution)
-        active_turn = list(messages[current_turn_start:])
-        recent_messages = clean_past + active_turn
-        return existing_summary, recent_messages, summarized_count
+    clean_past = extract_clean_conversation_history(messages[summarized_count:current_turn_start])
+    active_turn = list(messages[current_turn_start:])
+    past_tokens = await count_message_tokens_async(clean_past) if clean_past else 0
 
-    # 2. Summarization Triggered (num_unsummarized >= 10):
-    # Take the oldest 5 unsummarized completed turns to summarize
-    # Cutoff index is the start of the 6th unsummarized turn
-    cutoff_idx = unsummarized_completed[5]
+    hit_turn_window = num_unsummarized >= MEMORY_TURN_WINDOW
+    hit_token_limit = (num_unsummarized >= 1) and (past_tokens > MEMORY_TOKEN_LIMIT)
+
+    if not hit_turn_window and not hit_token_limit:
+        return (
+            existing_summary,
+            current_facts,
+            clean_past + active_turn,
+            summarized_count,
+            {
+                "trigger_reason": "none",
+                "history_tokens": past_tokens,
+                "unsummarized_turns": num_unsummarized,
+                "summarized_turns": 0,
+            },
+        )
+
+    if hit_turn_window and hit_token_limit:
+        trigger_reason = "turn_and_token_limit"
+    elif hit_token_limit:
+        trigger_reason = "token_limit_5000"
+    else:
+        trigger_reason = "turn_limit_5_plus_5"
+
+    # Summarize oldest 5 turns if >5 turns arrived under token limit, else summarize all completed unsummarized turns
+    if hit_turn_window and not hit_token_limit and num_unsummarized > MEMORY_TURN_WINDOW:
+        cutoff_idx = unsummarized_completed[MEMORY_TURN_WINDOW]
+        turns_condensed = MEMORY_TURN_WINDOW
+    else:
+        cutoff_idx = current_turn_start
+        turns_condensed = num_unsummarized
 
     msgs_to_summarize = messages[summarized_count:cutoff_idx]
     clean_to_summarize = extract_clean_conversation_history(msgs_to_summarize)
     new_summarized_count = cutoff_idx
 
-    # Retain the remaining 5 completed turns (clean User + AI) + full active turn
     clean_recent_past = extract_clean_conversation_history(messages[cutoff_idx:current_turn_start])
-    active_turn = list(messages[current_turn_start:])
     recent_messages = clean_recent_past + active_turn
 
     if not clean_to_summarize:
-        return existing_summary, recent_messages, summarized_count
+        return (
+            existing_summary,
+            current_facts,
+            recent_messages,
+            summarized_count,
+            {
+                "trigger_reason": "none",
+                "history_tokens": past_tokens,
+                "unsummarized_turns": num_unsummarized,
+                "summarized_turns": 0,
+            },
+        )
 
     formatted_new_msgs = format_messages_for_summary(clean_to_summarize)
     prompt_parts = []
     if existing_summary:
         prompt_parts.append(
-            f"### PRIOR PERSISTENT SUMMARY (Retain all critical motives, names, dates, and facts):\n{existing_summary}"
+            f"### PRIOR PERSISTENT SUMMARY:\n{existing_summary}"
         )
+    if current_facts:
         prompt_parts.append(
-            f"### NEW CONVERSATION TURNS TO INTEGRATE (User Queries & Final Answers):\n{formatted_new_msgs}"
+            f"### PRIOR KEY-VALUE MEMORY FACTS (JSON):\n{json.dumps(current_facts, indent=2)}"
         )
-        prompt_parts.append(
-            "Update and condense the persistent summary by incorporating the new conversation turns above. "
-            "Ensure ALL important names, dates, user motives, project goals, and key decisions from both the existing summary "
-            "and new turns are strictly preserved across this repeated summarization."
-        )
-    else:
-        prompt_parts.append(
-            f"### CONVERSATION TURNS TO SUMMARIZE (Previous User Inputs and Final Answers):\n{formatted_new_msgs}"
-        )
-        prompt_parts.append(
-            "Summarize the conversation turns above into a dense, high-retention summary. "
-            "Ensure you explicitly capture the user's main motive, important names, dates, deadlines, and key factual points "
-            "so that they remain persistent across future summarizations."
-        )
+    prompt_parts.append(
+        f"### COMPLETED CONVERSATION TURNS TO SUMMARIZE ({turns_condensed} turn(s)):\n{formatted_new_msgs}"
+    )
+    prompt_parts.append(
+        "Produce the updated `narrative_summary` and `key_value_facts` JSON integrating all durable entities, "
+        "dates, budgets, numbers, preferences, constraints, and decisions."
+    )
 
     summary_prompt = "\n\n".join(prompt_parts)
     time_str = datetime.now().strftime("%H:%M:%S")
 
     try:
-        print(f"[AutoFlow Graph] [{time_str}] Summarizing 5 conversation turns for conversation memory (total_user_inputs={total_user_inputs}, unsummarized_completed={num_unsummarized})...")
+        print(
+            f"[AutoFlow Graph] [{time_str}] Memory compaction triggered ({trigger_reason}): "
+            f"summarizing {turns_condensed} turn(s), embedding_tokens={past_tokens}, total_user_inputs={total_user_inputs}..."
+        )
         sum_messages = [
             SystemMessage(content=SUMMARIZER_SYSTEM_PROMPT),
-            HumanMessage(content=summary_prompt)
+            HumanMessage(content=summary_prompt),
         ]
         sum_response = await invoke_llm_with_retry(llm, sum_messages, max_retries=2, initial_delay=2.0)
-        updated_summary = extract_text_content(sum_response.content).strip()
-        print(f"[AutoFlow Graph] [{time_str}] -> Persistent summary updated ({len(updated_summary)} chars). Retaining {len(clean_recent_past)} past turn message(s) + active turn in context.")
-        return updated_summary, recent_messages, new_summarized_count
+        narrative_summary, new_facts = _parse_memory_summary_response(extract_text_content(sum_response.content))
+        updated_summary = narrative_summary or existing_summary
+        updated_facts = _merge_memory_facts(current_facts, new_facts)
+
+        if conversation_id:
+            await ChatRepository.update_conversation_memory(
+                conversation_id=conversation_id,
+                memory_summary=updated_summary,
+                memory_facts=updated_facts,
+                summarized_message_count=new_summarized_count,
+            )
+
+        print(
+            f"[AutoFlow Graph] [{time_str}] -> Compaction complete: summary={len(updated_summary or '')} chars, "
+            f"key_value_facts={len(updated_facts)} key(s)."
+        )
+        return (
+            updated_summary,
+            updated_facts,
+            recent_messages,
+            new_summarized_count,
+            {
+                "trigger_reason": trigger_reason,
+                "history_tokens": past_tokens,
+                "unsummarized_turns": num_unsummarized,
+                "summarized_turns": turns_condensed,
+            },
+        )
     except Exception as err:
         print(f"[AutoFlow Graph] [{time_str}] Summarizer fallback error: {err}")
-        return existing_summary, recent_messages, new_summarized_count
+        return (
+            existing_summary,
+            current_facts,
+            recent_messages,
+            new_summarized_count,
+            {
+                "trigger_reason": f"{trigger_reason}_error",
+                "history_tokens": past_tokens,
+                "unsummarized_turns": num_unsummarized,
+                "summarized_turns": turns_condensed,
+            },
+        )
+
+
+def _resolve_llm_model_and_streaming(llm) -> tuple[str, bool]:
+    """Inspect wrapped or bound LangChain LLM to determine model name and streaming flag."""
+    target = getattr(llm, "bound", llm)
+    model_name = str(getattr(target, "model", "") or settings.GEMINI_MODEL)
+    streaming = bool(getattr(target, "streaming", True))
+    return model_name, streaming
 
 
 async def invoke_llm_with_retry(llm, messages, max_retries: int = 2, initial_delay: float = 1.5):
-    """Invoke LLM with graceful retry, exponential backoff, and model fallback on 429/503/high demand."""
+    """Invoke LLM with graceful retry, exponential backoff, and model fallback on 503/geo/model errors."""
     for attempt in range(max_retries + 1):
         try:
             return await llm.ainvoke(messages)
@@ -333,23 +509,47 @@ async def invoke_llm_with_retry(llm, messages, max_retries: int = 2, initial_del
                 delay = initial_delay * (attempt + 1)
                 print(f"[AutoFlow LLM] Transient error encountered ({err_msg[:60]}...). Retrying {attempt+1}/{max_retries} in {delay}s...")
                 await asyncio.sleep(delay)
-            else:
-                # If unavailable due to 503/high demand, attempt fallback to stable gemini-2.5-flash
-                if any(k in err_msg for k in ["503", "UNAVAILABLE", "high demand", "Spikes in demand"]):
-                    try:
-                        print(f"[AutoFlow LLM] Primary model experiencing high demand. Engaging automatic fallback to 'gemini-2.5-flash'...")
-                        fallback_base = get_gemini_llm(model_name="gemini-2.5-flash", temperature=0.2, streaming=True)
-                        if hasattr(llm, "bound") and hasattr(llm.bound, "tools"):
-                            tools = getattr(llm.bound, "tools", None)
-                            fallback_llm = fallback_base.bind_tools(tools) if tools else fallback_base
-                        elif hasattr(llm, "tools"):
-                            fallback_llm = fallback_base.bind_tools(llm.tools)
-                        else:
-                            fallback_llm = fallback_base
-                        return await fallback_llm.ainvoke(messages)
-                    except Exception as fb_err:
-                        print(f"[AutoFlow LLM] Fallback model invocation error: {fb_err}")
-                raise e
+                continue
+
+            current_model, is_streaming = _resolve_llm_model_and_streaming(llm)
+            should_fallback = any(
+                k in err_msg
+                for k in [
+                    "503",
+                    "UNAVAILABLE",
+                    "high demand",
+                    "Spikes in demand",
+                    "FAILED_PRECONDITION",
+                    "User location is not supported",
+                    "NOT_FOUND",
+                    "is not found for API version",
+                ]
+            )
+            if should_fallback and "gemini-2.5-flash" not in current_model.lower():
+                try:
+                    print(
+                        f"[AutoFlow LLM] Model '{current_model}' unavailable ({err_msg[:80]}...). "
+                        "Engaging automatic fallback to 'gemini-2.5-flash'..."
+                    )
+                    fallback_base = get_gemini_llm(
+                        model_name="gemini-2.5-flash",
+                        temperature=0.2,
+                        streaming=is_streaming,
+                    )
+                    if hasattr(llm, "bound") and hasattr(llm, "kwargs") and llm.kwargs.get("tools"):
+                        fallback_llm = fallback_base.bind_tools(llm.kwargs["tools"])
+                    elif hasattr(llm, "bound") and hasattr(llm.bound, "tools"):
+                        tools = getattr(llm.bound, "tools", None)
+                        fallback_llm = fallback_base.bind_tools(tools) if tools else fallback_base
+                    elif hasattr(llm, "tools"):
+                        fallback_llm = fallback_base.bind_tools(llm.tools)
+                    else:
+                        fallback_llm = fallback_base
+                    return await fallback_llm.ainvoke(messages)
+                except Exception as fb_err:
+                    print(f"[AutoFlow LLM] Fallback model invocation error: {fb_err}")
+                    raise fb_err from e
+            raise e
 
 
 async def agent_node(state: AgentState) -> Dict[str, Any]:
@@ -368,15 +568,17 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
                 research_goal = extract_text_content(msg.content)
                 break
 
-    # 1. Manage conversation history with 10-turn sliding window summarization:
-    # Retains only clean User & AI responses in past history (filters out intermediate tool outputs).
-    # Keeps 10 conversations in history; at 11th turn, summarizes turns 1-5 and retains turns 6-10.
-    # Every 5 turns thereafter (16th, 21st...), condenses next 5 turns into persistent summary.
-    summary, context_messages, count_summarized = await manage_conversation_memory(
+    # 1. Manage conversation history with 5 + 5 sliding window & 5,000 embedding-token compaction:
+    # Retains only clean User & AI responses in past history (strips ToolMessages and old base64 images).
+    # Summarizes when >= 5 completed unsummarized turns accumulate (6th turn) OR tokens > 5,000,
+    # while persisting structured key-value JSON facts in Supabase that stay attached irrespective of 5k limits.
+    summary, memory_facts, context_messages, count_summarized, _mem_meta = await manage_conversation_memory(
         messages=messages,
         existing_summary=state.get("summary"),
+        existing_facts=state.get("memory_facts"),
         summarized_count=state.get("summarized_message_count", 0),
         llm=summarizer_llm,
+        conversation_id=state.get("conversation_id"),
     )
 
     llm_messages = list(context_messages)
@@ -427,6 +629,18 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
             )
         )
         system_messages.append(summary_system_msg)
+    if memory_facts:
+        facts_json_str = json.dumps(memory_facts, indent=2, ensure_ascii=False)
+        system_messages.append(
+            SystemMessage(
+                content=(
+                    "## PERSISTENT KEY-VALUE MEMORY FACTS (ALWAYS RETAINED)\n"
+                    "These critical key-value facts from Supabase conversation memory are ALWAYS appended "
+                    "to your context irrespective of the 5,000-token compaction limit:\n"
+                    f"```json\n{facts_json_str}\n```"
+                )
+            )
+        )
 
     # 4. Inject trusted Document RAG Scope into prompt
     selected_files = state.get("selected_file_ids")
@@ -450,10 +664,14 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         )
         system_messages.append(files_system_msg)
 
-    # 5. Dynamic Tool Binding & Disabled-Tool Out-of-Scope Guidance
+    # 5. Dynamic Tool Binding, Circuit Breaker Filtering, & Disabled-Tool Out-of-Scope Guidance
     enabled_tools = state.get("enabled_tools")
+    disabled_turn_tools = set(state.get("disabled_turn_tools") or [])
+    total_tool_calls = int(state.get("total_tool_calls") or 0)
+
     if enabled_tools is not None:
-        active_tool_instances = [t for t in ALL_TOOLS if getattr(t, "name", "") in enabled_tools]
+        effective_enabled = [name for name in enabled_tools if name not in disabled_turn_tools]
+        active_tool_instances = [t for t in ALL_TOOLS if getattr(t, "name", "") in effective_enabled]
         current_llm = base_streaming_llm.bind_tools(active_tool_instances) if active_tool_instances else base_streaming_llm
 
         disabled_tool_names = [getattr(t, "name", "") for t in ALL_TOOLS if getattr(t, "name", "") not in enabled_tools]
@@ -502,12 +720,48 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
             )
             system_messages.append(SystemMessage(content=tool_restriction_content))
     else:
-        current_llm = model_with_tools
+        if disabled_turn_tools:
+            active_tool_instances = [
+                t for t in ALL_TOOLS if getattr(t, "name", "") not in disabled_turn_tools
+            ]
+            current_llm = (
+                base_streaming_llm.bind_tools(active_tool_instances)
+                if active_tool_instances
+                else base_streaming_llm
+            )
+        else:
+            current_llm = model_with_tools
 
-    # Loop Protection: If iteration >= 4, prevent tool loops by stripping tool bindings and forcing direct synthesis
-    if iteration >= 4:
-        print(f"[AutoFlow Graph] [{time_str}] -> Iteration {iteration} reached: Enforcing direct synthesis (unbinding tools)")
+    if disabled_turn_tools:
+        system_messages.append(
+            SystemMessage(
+                content=(
+                    "## CIRCUIT BREAKER NOTICE\n"
+                    f"The following tool(s) failed or returned empty results repeatedly in this turn and have been paused: "
+                    f"{', '.join(sorted(disabled_turn_tools))}.\n"
+                    "Do NOT attempt to call them again. Answer using other tools or synthesize honestly from the evidence already gathered."
+                )
+            )
+        )
+
+    # Loop & Budget Protection: Enforce direct synthesis if iteration >= 4 or turn tool budget reached
+    if iteration >= 4 or total_tool_calls >= MAX_TOOL_CALLS_PER_TURN:
+        reason = (
+            f"Iteration {iteration} reached"
+            if iteration >= 4
+            else f"Tool call budget ({total_tool_calls}/{MAX_TOOL_CALLS_PER_TURN}) reached"
+        )
+        print(f"[AutoFlow Graph] [{time_str}] -> {reason}: Enforcing direct synthesis (unbinding tools)")
         current_llm = base_streaming_llm
+        system_messages.append(
+            SystemMessage(
+                content=(
+                    "## SYNTHESIS DIRECTIVE\n"
+                    "No additional tool calls are permitted for this turn. "
+                    "Synthesize a complete, honest final answer immediately from the conversation and tool evidence already collected."
+                )
+            )
+        )
 
     llm_messages = system_messages + llm_messages
 
@@ -571,23 +825,75 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
         "last_tool_call": response.tool_calls[0] if has_tool_calls else None,
         "status": "tools_requested" if has_tool_calls else "completed",
         "summary": summary,
+        "memory_facts": memory_facts,
         "summarized_message_count": count_summarized,
     }
 
 
+def _normalize_for_hash(value: Any) -> Any:
+    """Normalize tool arguments for duplicate-call hashing (case/whitespace-insensitive strings)."""
+    if isinstance(value, str):
+        return " ".join(value.strip().lower().split())
+    if isinstance(value, dict):
+        return {str(k): _normalize_for_hash(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_for_hash(item) for item in value]
+    return value
+
+
+def _compute_tool_signature(tool_name: str, tool_args: Any) -> str:
+    """Compute a deterministic hash signature for `(tool_name, normalized_args)`."""
+    normalized = _normalize_for_hash(tool_args if tool_args is not None else {})
+    serialized = json.dumps(normalized, sort_keys=True, default=str)
+    return hashlib.sha256(f"{tool_name}:{serialized}".encode("utf-8")).hexdigest()[:16]
+
+
+def _is_tool_unproductive(output_text: str, status: str) -> bool:
+    """Detect runtime errors or empty/no-result sentinel outputs for circuit-breaker tracking."""
+    if status == "failed":
+        return True
+    cleaned = (output_text or "").strip()
+    if not cleaned:
+        return True
+    unproductive_prefixes = (
+        "Error:",
+        "Error executing",
+        "NO_FILES_SELECTED:",
+        "No relevant excerpts found",
+        "No search results found",
+        "Warning: No text or markdown content could be extracted",
+    )
+    return any(cleaned.startswith(prefix) for prefix in unproductive_prefixes)
+
+
+def _find_prior_evidence_preview(
+    evidence_items: List[Dict[str, Any]],
+    tool_name: str,
+    target_sig: str,
+) -> str:
+    """Return a concise preview of a previously executed call with the same signature."""
+    for item in reversed(evidence_items or []):
+        if item.get("tool") == tool_name and _compute_tool_signature(tool_name, item.get("input")) == target_sig:
+            raw = str(item.get("output", "")).strip().replace("\n", " ")
+            return (raw[:280] + "...") if len(raw) > 280 else raw
+    return "(previous result already in conversation context)"
+
+
 async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
-    """Parallel Tool Executor: Concurrently executes all requested tool calls via asyncio.gather."""
+    """Parallel Tool Executor with signature deduplication, per-tool circuit breakers, and turn budget."""
     start_time = time.perf_counter()
 
-    # Synchronize trusted runtime document scope for RAG tool
+    # Synchronize trusted runtime document scope while preserving active user_id
     selected_files = state.get("selected_file_ids")
     if selected_files is not None:
-        set_active_turn_files(selected_files)
+        current_files, current_uid = get_active_turn_files()
+        if list(selected_files) != current_files:
+            set_active_turn_files(selected_files, user_id=current_uid)
 
     messages = state.get("messages", [])
     last_msg = messages[-1] if messages else None
     raw_tool_calls = getattr(last_msg, "tool_calls", []) or []
-    
+
     # Cap parallel tools per turn to avoid token limits
     if len(raw_tool_calls) > MAX_PARALLEL_TOOLS_PER_TURN:
         print(f"[AutoFlow Graph] Capping tool calls from {len(raw_tool_calls)} to {MAX_PARALLEL_TOOLS_PER_TURN} to conserve token budget.")
@@ -599,31 +905,105 @@ async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
     base_step_id = len(state.get("execution_steps", []))
     time_str = datetime.now().strftime("%H:%M:%S")
 
-    print(f"\n[AutoFlow Graph] [{time_str}] Step {base_step_id + 1} -> Entering Node [tools] (Parallel Executor)")
-    print(f"[AutoFlow Graph] [{time_str}] -> Executing {len(tool_calls)} tool call(s) concurrently via asyncio.gather...")
+    existing_evidence = list(state.get("evidence", []))
+    existing_tool_results = list(state.get("tool_results", []))
+    attempted_sigs_list = list(state.get("attempted_tool_signatures") or [])
+    attempted_sigs = set(attempted_sigs_list)
+    failed_counts: Dict[str, int] = dict(state.get("failed_tool_counts") or {})
+    disabled_tools_list = list(state.get("disabled_turn_tools") or [])
+    disabled_tools_set = set(disabled_tools_list)
+    total_calls_so_far = int(state.get("total_tool_calls") or 0)
+    remaining_budget = max(0, MAX_TOOL_CALLS_PER_TURN - total_calls_so_far)
 
-    async def execute_single_tool(tc: Dict[str, Any], idx: int):
+    # Pre-classify tool calls before asyncio.gather so intra-batch duplicates and budgets are enforced cleanly
+    enabled_tool_list = state.get("enabled_tools")
+    planned_calls: List[Dict[str, Any]] = []
+    executed_count_delta = 0
+
+    for idx, tc in enumerate(tool_calls):
         tool_name = tc.get("name", "")
         tool_args = tc.get("args", {})
         tool_call_id = tc.get("id", f"call_{idx}")
-        t_start = time.perf_counter()
-        
-        enabled_tool_list = state.get("enabled_tools")
+        sig = _compute_tool_signature(tool_name, tool_args)
+
         if enabled_tool_list is not None and tool_name not in enabled_tool_list:
+            guard_reason = "disabled_by_user"
+        elif tool_name in disabled_tools_set:
+            guard_reason = "circuit_breaker"
+        elif sig in attempted_sigs:
+            guard_reason = "duplicate"
+        elif remaining_budget <= 0:
+            guard_reason = "budget_exhausted"
+        else:
+            guard_reason = "execute"
+            attempted_sigs.add(sig)
+            attempted_sigs_list.append(sig)
+            remaining_budget -= 1
+            executed_count_delta += 1
+
+        planned_calls.append({
+            "idx": idx,
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "tool_call_id": tool_call_id,
+            "sig": sig,
+            "guard_reason": guard_reason,
+        })
+
+    print(f"\n[AutoFlow Graph] [{time_str}] Step {base_step_id + 1} -> Entering Node [tools] (Parallel Executor)")
+    print(
+        f"[AutoFlow Graph] [{time_str}] -> Processing {len(planned_calls)} tool call(s) "
+        f"(executing={executed_count_delta}, budget={total_calls_so_far + executed_count_delta}/{MAX_TOOL_CALLS_PER_TURN})..."
+    )
+
+    async def execute_single_tool(plan: Dict[str, Any]):
+        idx = plan["idx"]
+        tool_name = plan["tool_name"]
+        tool_args = plan["tool_args"]
+        tool_call_id = plan["tool_call_id"]
+        sig = plan["sig"]
+        guard_reason = plan["guard_reason"]
+        t_start = time.perf_counter()
+        track_for_breaker = False
+
+        if guard_reason == "disabled_by_user":
             output_content = (
                 f"Notice: The tool '{tool_name}' is currently disabled in the user's settings. "
                 "Do NOT attempt to invoke this tool again. Please synthesize your response directly using your internal knowledge "
                 "and politely inform the user that the tool is toggled off."
             )
             t_status = "success"
+        elif guard_reason == "circuit_breaker":
+            output_content = (
+                f"[Circuit Breaker] The tool '{tool_name}' was paused for this turn after "
+                f"{MAX_CONSECUTIVE_TOOL_FAILURES} consecutive failed or empty attempts. "
+                "Do NOT call it again. Use an alternative tool or synthesize your answer from existing evidence."
+            )
+            t_status = "skipped"
+        elif guard_reason == "duplicate":
+            prior_preview = _find_prior_evidence_preview(existing_evidence, tool_name, sig)
+            output_content = (
+                f"[Duplicate Call Blocked] You already executed '{tool_name}' with equivalent arguments in this turn. "
+                f"Prior result preview: {prior_preview}\n"
+                "Do NOT repeat identical calls. Either reformulate with meaningfully different arguments or synthesize your final response."
+            )
+            t_status = "deduplicated"
+        elif guard_reason == "budget_exhausted":
+            output_content = (
+                f"[Tool Budget Reached] Per-turn limit of {MAX_TOOL_CALLS_PER_TURN} tool calls reached. "
+                "Synthesize your final response now using the evidence already collected."
+            )
+            t_status = "skipped"
         else:
+            track_for_breaker = True
             try:
                 tool_fn = TOOL_MAP.get(tool_name)
                 if tool_fn:
                     output_content = await tool_fn.ainvoke(tool_args)
+                    t_status = "success"
                 else:
                     output_content = f"Error: Tool '{tool_name}' is not registered."
-                t_status = "success"
+                    t_status = "failed"
             except Exception as err:
                 output_content = f"Error executing tool '{tool_name}': {str(err)}"
                 t_status = "failed"
@@ -631,7 +1011,7 @@ async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
         t_elapsed = round((time.perf_counter() - t_start) * 1000, 2)
         text_out = extract_text_content(output_content)
         preview = (text_out[:120] + "...") if len(text_out) > 120 else text_out
-        print(f"[AutoFlow Graph] [{time_str}]    * Finished [{tool_name}]: {preview} (took {t_elapsed}ms)")
+        print(f"[AutoFlow Graph] [{time_str}]    * Finished [{tool_name}] ({t_status}): {preview} (took {t_elapsed}ms)")
         RAGTerminalLogger.log_workflow_tool_flow(
             tool_name=tool_name,
             tool_input=tool_args,
@@ -640,12 +1020,12 @@ async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
         )
 
         tool_msg = ToolMessage(content=str(output_content), tool_call_id=tool_call_id, name=tool_name)
-        
+
         step: ExecutionStep = {
             "step_id": base_step_id + idx + 1,
             "node": tool_name,
             "type": "tool",
-            "action": f"Executed tool: {tool_name}",
+            "action": f"Executed tool: {tool_name}" if track_for_breaker else f"Guarded tool ({guard_reason}): {tool_name}",
             "input": tool_args,
             "output": {"result": text_out},
             "status": t_status,
@@ -655,28 +1035,46 @@ async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
             "timestamp": datetime.now().strftime("%H:%M:%S.%f")[:-3],
         }
 
-        evidence_item = {
-            "tool": tool_name,
-            "input": tool_args,
-            "output": text_out,
-            "timestamp": time_str,
-            "iteration": iteration,
-        }
+        evidence_item = (
+            {
+                "tool": tool_name,
+                "input": tool_args,
+                "output": text_out,
+                "timestamp": time_str,
+                "iteration": iteration,
+            }
+            if track_for_breaker
+            else None
+        )
 
-        return tool_msg, step, evidence_item
+        return tool_msg, step, evidence_item, tool_name, t_status, text_out, track_for_breaker
 
-    # Run all tool calls concurrently
-    results = await asyncio.gather(*[execute_single_tool(tc, i) for i, tc in enumerate(tool_calls)])
-    
+    # Run planned tool calls concurrently
+    results = await asyncio.gather(*[execute_single_tool(plan) for plan in planned_calls])
+
     total_elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
     print(f"[AutoFlow Graph] [{time_str}] <- All parallel tools completed in {total_elapsed_ms}ms total")
 
     tool_messages = [r[0] for r in results]
     new_steps = [r[1] for r in results]
-    new_evidence = [r[2] for r in results]
+    new_evidence = [r[2] for r in results if r[2] is not None]
 
-    existing_evidence = list(state.get("evidence", []))
-    existing_tool_results = list(state.get("tool_results", []))
+    # Update per-tool failure streaks & circuit breakers deterministically
+    for _msg, _step, _ev, t_name, t_status, text_out, was_executed in results:
+        if not was_executed:
+            continue
+        if _is_tool_unproductive(text_out, t_status):
+            new_fail_count = failed_counts.get(t_name, 0) + 1
+            failed_counts[t_name] = new_fail_count
+            if new_fail_count >= MAX_CONSECUTIVE_TOOL_FAILURES and t_name not in disabled_tools_set:
+                disabled_tools_set.add(t_name)
+                disabled_tools_list.append(t_name)
+                print(
+                    f"[AutoFlow Graph] [{time_str}] ! Circuit breaker tripped for tool '{t_name}' "
+                    f"after {new_fail_count} unproductive attempt(s)."
+                )
+        else:
+            failed_counts[t_name] = 0
 
     return {
         "messages": tool_messages,
@@ -684,6 +1082,10 @@ async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
         "evidence": existing_evidence + new_evidence,
         "tool_results": existing_tool_results + new_evidence,
         "execution_steps": new_steps,
+        "attempted_tool_signatures": attempted_sigs_list,
+        "failed_tool_counts": failed_counts,
+        "disabled_turn_tools": disabled_tools_list,
+        "total_tool_calls": total_calls_so_far + executed_count_delta,
         "status": "tools_executed",
     }
 
@@ -800,12 +1202,20 @@ async def validator_node(state: AgentState) -> Dict[str, Any]:
 
 
 def should_continue_agent(state: AgentState) -> Literal["tools", "validator"]:
-    """Routing from Agent (Decision + Synthesizer): if tool calls are present -> tools, else -> validator."""
+    """Routing from Agent (Decision + Synthesizer): if tool calls are present within budget -> tools, else -> validator."""
     messages = state.get("messages", [])
     last_message = messages[-1] if messages else None
+    total_tool_calls = int(state.get("total_tool_calls") or 0)
+    iteration = int(state.get("iteration_count") or 0)
     time_str = datetime.now().strftime("%H:%M:%S")
 
     if last_message and getattr(last_message, "tool_calls", None):
+        if total_tool_calls >= MAX_TOOL_CALLS_PER_TURN or iteration >= 5:
+            print(
+                f"[AutoFlow Graph] [{time_str}] -> Routing: [agent] -> [validator] "
+                f"(Tool budget {total_tool_calls}/{MAX_TOOL_CALLS_PER_TURN} or iter {iteration} reached)"
+            )
+            return "validator"
         print(f"[AutoFlow Graph] [{time_str}] -> Routing: [agent] -> [tools] (Needs Parallel Tool Execution)")
         return "tools"
     print(f"[AutoFlow Graph] [{time_str}] -> Routing: [agent] -> [validator] (Evaluating Task Completeness)")
@@ -879,6 +1289,64 @@ def build_chatbot_graph(checkpointer=memory_checkpointer):
 chatbot_graph = build_chatbot_graph()
 
 
+async def synthesize_recursion_fallback(
+    research_goal: str,
+    state_values: Optional[Dict[str, Any]] = None,
+    streamed_evidence: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """
+    Gracefully synthesize a best-effort final response when LangGraph's recursion_limit
+    is reached, using any already-synthesized AI text or accumulated tool evidence.
+    """
+    values = state_values or {}
+    for msg in reversed(values.get("messages", []) or []):
+        if isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None):
+            text = extract_text_content(msg.content).strip()
+            if text:
+                return text
+
+    evidence_items = list(values.get("evidence") or streamed_evidence or [])
+    if not evidence_items:
+        return (
+            "I reached the maximum reasoning step limit before completing all sub-steps. "
+            "Please try narrowing your request or breaking it into smaller questions."
+        )
+
+    snippets: List[str] = []
+    for idx, item in enumerate(evidence_items[:8], start=1):
+        tool_name = str(item.get("tool", "tool"))
+        raw_out = str(item.get("output", "")).strip()
+        if len(raw_out) > 1500:
+            raw_out = raw_out[:1500] + "..."
+        snippets.append(f"[{idx}] ({tool_name}):\n{raw_out}")
+
+    evidence_summary = "\n\n".join(snippets)
+    fallback_messages = [
+        SystemMessage(
+            content=(
+                "The agent hit its maximum reasoning step limit before final synthesis. "
+                "Synthesize a clear, honest response to the user's query using ONLY the gathered tool evidence below. "
+                "Explicitly mention any parts that could not be completed."
+            )
+        ),
+        HumanMessage(
+            content=f"User Request:\n{research_goal}\n\nCollected Evidence:\n{evidence_summary}"
+        ),
+    ]
+    try:
+        resp = await invoke_llm_with_retry(summarizer_llm, fallback_messages, max_retries=0)
+        synthesized = extract_text_content(resp.content).strip()
+        if synthesized:
+            return synthesized
+    except Exception as exc:
+        print(f"[AutoFlow Graph] Recursion fallback synthesis failed: {exc}")
+
+    return (
+        "Reached the maximum reasoning step limit. Here is a summary of the raw findings collected:\n\n"
+        + "\n\n".join(snippets[:4])
+    )
+
+
 def get_graph_schema() -> Dict[str, Any]:
     """Return structured graph topology metadata for visual UI rendering."""
     return {
@@ -895,7 +1363,7 @@ def get_graph_schema() -> Dict[str, Any]:
                 "id": "agent",
                 "label": "AutoFlow Agent",
                 "type": "llm",
-                "description": "Gemini decides actions, dispatches parallel tools, and synthesizes answers directly.",
+                "description": "Gemini decides actions, dispatches parallel tools, handles automatic model fallback, and synthesizes answers directly.",
                 "icon": "Brain",
                 "color": "#6366f1",
             },
@@ -903,7 +1371,7 @@ def get_graph_schema() -> Dict[str, Any]:
                 "id": "tools",
                 "label": "Tool Dispatcher",
                 "type": "tool",
-                "description": "Executes tool calls",
+                "description": "Parallel asyncio.gather executor guarded by signature deduplication, per-tool circuit breakers, and turn budget caps.",
                 "icon": "Wrench",
                 "color": "#ec4899",
             },
@@ -911,7 +1379,7 @@ def get_graph_schema() -> Dict[str, Any]:
                 "id": "validator",
                 "label": "Validator",
                 "type": "validator",
-                "description": "Evaluates if the full user prompt is answered; loops back to agent if more generation is required.",
+                "description": "Evaluates task completeness (>= 80% threshold); loops back to agent if gaps remain.",
                 "icon": "ShieldCheck",
                 "color": "#f59e0b",
             },
@@ -919,7 +1387,7 @@ def get_graph_schema() -> Dict[str, Any]:
                 "id": "__end__",
                 "label": "Final Output",
                 "type": "end",
-                "description": "Delivers the synthesized response once completeness is confirmed.",
+                "description": "Delivers synthesized response immediately and triggers non-blocking async evaluation (faithfulness, RAG precision, citations).",
                 "icon": "CheckCircle2",
                 "color": "#14b8a6",
             },
@@ -946,12 +1414,14 @@ def get_graph_schema() -> Dict[str, Any]:
         ],
         "model": settings.GEMINI_MODEL,
         "features": [
-            "Unified Decision + Synthesizer Agent",
-            "Parallel Async Tool Execution",
+            "Unified Decision + Synthesizer Agent with Auto Model Fallback",
+            "Parallel Async Tool Execution (asyncio.gather)",
+            "Tool Signature Deduplication & Per-Tool Circuit Breakers",
+            "Explicit recursion_limit (16) & Graceful Fallback Synthesis",
             "Multimodal Image Vision Analysis (5 MB limit)",
             "Hybrid Document RAG (Dense + BM25 + RRF + Reranker)",
-            "Dynamic Tool Enablement & Controls",
-            "Task Completeness Controller & Continuation Loop",
-            "Memory Checkpointer & Observability"
+            "Task Completeness Gate (>= 80% Threshold)",
+            "Non-Blocking Async Post-Turn Evaluation (Faithfulness, RAG Relevance/Precision, Citations)",
+            "Memory Checkpointer, Langfuse Tracing & Structured Error Handling"
         ]
     }

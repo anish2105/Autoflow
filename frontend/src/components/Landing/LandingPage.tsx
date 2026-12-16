@@ -85,9 +85,9 @@ const PRODUCTION_TOOLS: ProductionToolSpec[] = [
     iconBorder: '#C7D7F0',
     signature: 'retrieve_document_context(query: str, file_ids?: str[], top_k: int = 5)',
     engine: 'Pinecone Serverless (1536-dim) + In-Memory BM25 + Reciprocal Rank Fusion (RRF)',
-    description: 'Fuses dense semantic embeddings (text-embedding-004) with sparse lexical BM25 token scores via Reciprocal Rank Fusion (k=60). Ingests multi-format corporate files partitioned with LlamaCloud Fast/Agentic OCR and 32KB window chunking.',
-    p50: '6.86s',
-    p95: '17.46s',
+    description: 'Fuses dense semantic embeddings (models/gemini-embedding-2) with sparse lexical BM25 token scores via Reciprocal Rank Fusion (k=60). Ingests multi-format corporate files partitioned with LlamaCloud Fast/Agentic OCR and 32KB window chunking.',
+    p50: '6.65s',
+    p95: '17.10s',
     concurrency: 'Parallel Safe (asyncio.gather)',
     failover: 'Automatic fallback to in-memory lexical BM25 if vector index unpopulated',
   },
@@ -105,8 +105,8 @@ const PRODUCTION_TOOLS: ProductionToolSpec[] = [
     signature: 'web_search(query: str, search_depth?: "basic" | "advanced")',
     engine: 'Tavily AI Search Engine & Web Aggregator',
     description: 'Scans authoritative live web sources, real-time news publications, and official API documentation portals. Cleans and ranks snippets, generating numbered bracket citation anchors with automated domain relevance scoring.',
-    p50: '3.50s',
-    p95: '4.30s',
+    p50: '3.16s',
+    p95: '4.27s',
     concurrency: 'Parallel Safe (asyncio.gather)',
     failover: 'Query re-planning and expansion triggered on zero-result responses',
   },
@@ -124,8 +124,8 @@ const PRODUCTION_TOOLS: ProductionToolSpec[] = [
     signature: 'web_scrape(url: str)',
     engine: 'Firecrawl Headless Chromium DOM Parser',
     description: 'Traverses client-rendered JavaScript SPAs, bypasses anti-bot heuristics, strips ads, navbars, and cookie banners. Emits high-fidelity structured Markdown or clean table elements directly from live URLs and remote PDF documents.',
-    p50: '1.64s',
-    p95: '3.80s',
+    p50: '2.70s',
+    p95: '3.65s',
     concurrency: 'Parallel Safe (asyncio.gather)',
     failover: 'Direct HTTP streaming fallback with BeautifulSoup text extraction',
   },
@@ -162,8 +162,8 @@ const PRODUCTION_TOOLS: ProductionToolSpec[] = [
     signature: 'process_image(image_data: str, prompt?: str)',
     engine: 'Google Gemini 2.5 Flash Native Vision Core',
     description: 'Performs high-density OCR and spatial visual reasoning on user-uploaded screenshots, handwritten receipts, architectural schematics, and balance sheets. Preserves nested 2D table structures and converts graphical trends into structured text.',
-    p50: '2.10s',
-    p95: '4.50s',
+    p50: '40ms',
+    p95: '40ms',
     concurrency: 'Parallel Safe (asyncio.gather)',
     failover: 'Automatic client downscaling and MIME-type normalization (PNG/JPEG/WEBP)',
   },
@@ -220,7 +220,7 @@ const PRODUCTION_TOOLS: ProductionToolSpec[] = [
     engine: 'ReportLab Platypus Flowable Architecture',
     description: 'Compiles research briefs into publication-grade vector PDFs with justified typography, running headers, dynamic page numbering, custom hex color palettes, and resilient table pagination without orphan lines.',
     p50: '224ms',
-    p95: '410ms',
+    p95: '412ms',
     concurrency: 'Server-Side In-Memory Stream',
     failover: 'Automatic paragraph wrap and reflow on wide data table overflow',
   },
@@ -239,7 +239,7 @@ const PRODUCTION_TOOLS: ProductionToolSpec[] = [
     engine: 'OpenPyXL Multi-Sheet Spreadsheet Engine',
     description: 'Detects Markdown tables, delimiter-separated values, and financial projections, compiling them into formatted .xlsx workbooks with bold navy header rows, zebra-striped data rows, auto column widths, and freeze-pane layouts.',
     p50: '324ms',
-    p95: '580ms',
+    p95: '609ms',
     concurrency: 'Server-Side In-Memory Stream',
     failover: 'Formula injection sanitization (=, +, -, @) before cell emission',
   },
@@ -633,7 +633,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
             maxWidth: '820px',
             marginBottom: '38px',
           }}>
-            State-machine agent architecture powered by LangGraph, Google Gemini, and Pinecone Hybrid RAG (1536-dim dense vector + BM25 reciprocal rank fusion). Concurrently executes 10 autonomous tools via <code style={{ fontFamily: 'var(--font-mono)', fontSize: '0.88em', color: '#0D3273', background: 'rgba(13,50,115,0.06)', padding: '2px 6px', borderRadius: '4px' }}>asyncio.gather</code>, verified by an automated factual completeness gate with sub-300ms SSE streaming.
+            State-machine agent architecture powered by LangGraph, Google Gemini, and Pinecone Hybrid RAG (1536-dim dense vector + BM25 reciprocal rank fusion). Concurrently executes guarded parallel tools via <code style={{ fontFamily: 'var(--font-mono)', fontSize: '0.88em', color: '#0D3273', background: 'rgba(13,50,115,0.06)', padding: '2px 6px', borderRadius: '4px' }}>asyncio.gather</code>, compacts 5+5 / 5,000 embedding-token memory with persistent KV facts, and verifies responses via a completeness gate + async RAG evaluation.
           </p>
 
           {/* Hero Action Buttons */}
@@ -733,7 +733,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
             <span style={{ color: 'var(--border-strong)' }}>•</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <CheckCircle2 size={15} color="#059669" />
-              <span><strong>&lt; 300ms</strong> TTFT SSE Stream</span>
+              <span><strong>5+5 / 5k Token</strong> Memory &amp; KV Facts</span>
             </div>
           </div>
         </section>
@@ -1298,7 +1298,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
                   </div>
                 </div>
 
-                {/* Observability Details */}
+                {/* Observability & Loop Safeguard Details */}
                 <div style={{
                   padding: '16px 20px',
                   borderRadius: '12px',
@@ -1307,11 +1307,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '10px',
                   fontSize: '0.8rem',
                 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                     <Terminal size={16} color="#0D3273" />
-                    <span><strong>Real-Time Trace:</strong> Every node logs latency, input arguments, and output structures for full debugging visibility.</span>
+                    <span>
+                      <strong>Loop-Safe &amp; Audited:</strong> Tool signature deduplication, per-tool circuit breakers, <code style={{ fontFamily: 'var(--font-mono)' }}>recursion_limit=16</code> fallback, and non-blocking async faithfulness/RAG/citation scoring.
+                    </span>
                   </div>
                   <span style={{ fontWeight: 600, color: '#0D3273', cursor: 'pointer' }} onClick={() => onStartAsGuest()}>
                     Inspect Live Graph →
@@ -1436,15 +1440,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
         }}>
           {[
             {
-              stat: '< 300 ms',
-              title: 'Time-to-First-Token (TTFT)',
-              desc: 'FastAPI Server-Sent Events stream tokens over HTTP/2 with instant UI responsiveness.',
+              stat: '2.96 s',
+              title: 'Median LLM Node (p50)',
+              desc: 'Measured across 62 production Supabase agent steps (22 tool calls at 3.16 s median), streamed via SSE.',
               color: '#0D3273',
             },
             {
-              stat: '55%',
-              title: 'Parallel Latency Reduction',
-              desc: 'Up to 10 autonomous tools execute in parallel via non-blocking asyncio.gather fan-out.',
+              stat: '5+5 / 5k',
+              title: 'Token-Aware Memory Compaction',
+              desc: 'Counts tokens with models/gemini-embedding-2, compacts at turn 6 or >5,000 tokens, and pins memory_facts JSONB.',
               color: '#4F46E5',
             },
             {
@@ -1727,7 +1731,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
             </p>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '24px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '24px' }}>
             {/* Step 1 */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div style={{
@@ -1745,10 +1749,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
                 01
               </div>
               <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                StateGraph Intent & Planning
+                StateGraph Intent &amp; Model Fallback
               </h4>
               <p style={{ fontSize: '0.84rem', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-                The Decision Maker node analyzes user queries, resolves conversational dependencies, and plans parallel tool invocations across vector retrieval, web scraping, and mathematical evaluation.
+                The Decision Maker node plans parallel tool dispatches across RAG, web search, and AST math—automatically falling back to <code style={{ fontFamily: 'var(--font-mono)' }}>gemini-2.5-flash</code> on regional or 503 availability errors.
               </p>
             </div>
 
@@ -1769,10 +1773,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
                 02
               </div>
               <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                asyncio.gather Parallel Fan-Out
+                Guarded asyncio.gather Fan-Out
               </h4>
               <p style={{ fontSize: '0.84rem', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-                Tools execute concurrently via Python's non-blocking event loop. Dispatches up to 10 tools simultaneously, achieving a 55% latency reduction compared to serial execution chains.
+                Executes up to 6 concurrent tools (12 per-turn cap), protected by SHA-256 argument signature deduplication and per-tool circuit breakers that pause tools after 2 consecutive empty/failed attempts.
               </p>
             </div>
 
@@ -1793,10 +1797,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
                 03
               </div>
               <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                Corrective RAG Validator Gate
+                Completeness Gate &amp; Recursion Recovery
               </h4>
               <p style={{ fontSize: '0.84rem', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-                A dedicated validator evaluates factual completeness (&gt;= 80% threshold). If retrieval gaps or numerical discrepancies are detected, it triggers an autonomous re-planning loop.
+                A dedicated validator enforces &gt;= 80% task completeness before stream completion. Explicit <code style={{ fontFamily: 'var(--font-mono)' }}>recursion_limit=16</code> triggers graceful fallback synthesis from collected evidence if step caps are reached.
               </p>
             </div>
 
@@ -1817,10 +1821,58 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
                 04
               </div>
               <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                10-Turn Memory & SSE Stream
+                5+5 / 5,000-Token Memory &amp; KV Facts
               </h4>
               <p style={{ fontSize: '0.84rem', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-                A sliding compaction window preserves turns 6–10 in exact detail while synthesizing turns 1–5 into persistent state. Emits final output chunks via SSE with sub-300ms TTFT.
+                Measures history with <code style={{ fontFamily: 'var(--font-mono)' }}>models/gemini-embedding-2</code>, summarizes at turn 6 or &gt;5,000 tokens, and keeps <code style={{ fontFamily: 'var(--font-mono)' }}>memory_facts</code> JSONB attached permanently alongside SSE streaming.
+              </p>
+            </div>
+
+            {/* Step 5 */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{
+                width: '38px',
+                height: '38px',
+                borderRadius: '10px',
+                background: '#0284C7',
+                color: '#FFFFFF',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontWeight: 700,
+                fontSize: '0.92rem',
+              }}>
+                05
+              </div>
+              <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                Non-Blocking Async Post-Turn Eval
+              </h4>
+              <p style={{ fontSize: '0.84rem', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
+                After SSE <code style={{ fontFamily: 'var(--font-mono)' }}>done</code> unblocks the user, a semaphore-bounded worker verifies <code style={{ fontFamily: 'var(--font-mono)' }}>[p.X]</code>/<code style={{ fontFamily: 'var(--font-mono)' }}>[N]</code> citations and runs a batched Faithfulness, RAG Context Relevance &amp; Precision judge.
+              </p>
+            </div>
+
+            {/* Step 6 */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{
+                width: '38px',
+                height: '38px',
+                borderRadius: '10px',
+                background: '#7C3AED',
+                color: '#FFFFFF',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontWeight: 700,
+                fontSize: '0.92rem',
+              }}>
+                06
+              </div>
+              <h4 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                Langfuse &amp; Supabase Telemetry Sync
+              </h4>
+              <p style={{ fontSize: '0.84rem', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
+                Syncs completeness, faithfulness, RAG precision, and citation scores onto the OpenTelemetry <code style={{ fontFamily: 'var(--font-mono)' }}>trace_id</code> in Langfuse and persists full audit breakdowns into Supabase <code style={{ fontFamily: 'var(--font-mono)' }}>run_evaluations</code>.
               </p>
             </div>
           </div>
@@ -2871,7 +2923,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartAsGuest }) => {
               color: 'rgba(255, 255, 255, 0.85)',
               marginBottom: '36px',
             }}>
-              Launch AutoFlow today. Experience seamless parallel tools, clean sliding-window memory, and guaranteed task completeness.
+              Launch AutoFlow today. Experience guarded parallel tools, token-aware 5+5 memory with persistent KV facts, and verified task completeness.
             </p>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '14px', flexWrap: 'wrap' }}>

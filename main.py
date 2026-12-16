@@ -1,5 +1,6 @@
 import os
 import warnings
+from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,11 +14,23 @@ warnings.filterwarnings("ignore", message=".*temperature will be ignored.*")
 
 from config import settings
 from routers import chat_router, graph_router, export_router, documents_router, admin_router, user_router, workflows_router
+from services.eval_service import EvalService
+from services.langfuse_service import LangfuseService
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Ensure pending async evaluations and Langfuse buffers flush gracefully on shutdown."""
+    yield
+    await EvalService.wait_for_pending_evals(timeout=5.0)
+    LangfuseService.flush()
+
 
 app = FastAPI(
     title="AutoFlow LangGraph Chatbot",
     description="LangGraph-powered AI Chatbot with Gemini LLM, dynamic node visualizer, and tool execution.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Enable CORS for development

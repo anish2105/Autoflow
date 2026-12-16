@@ -172,6 +172,93 @@ class LangfuseService:
             return False
 
     @classmethod
+    def record_async_eval_scores(
+        cls,
+        trace_id: str,
+        faithfulness_score: Optional[float] = None,
+        rag_context_relevance_score: Optional[float] = None,
+        rag_context_precision_score: Optional[float] = None,
+        citation_accuracy_score: Optional[float] = None,
+        hallucination_detected: bool = False,
+        unsupported_claims: Optional[List[str]] = None,
+        citation_mismatches: Optional[List[str]] = None,
+        critique: str = "",
+        session_id: Optional[str] = None,
+    ) -> int:
+        """
+        Records asynchronous post-turn evaluation scores (normalized 0.0..1.0)
+        onto the existing Langfuse trace and flushes immediately.
+        Returns the number of score entries pushed.
+        """
+        if not cls.is_enabled() or not trace_id:
+            return 0
+
+        client = cls.get_client()
+        if not client:
+            return 0
+
+        metrics = [
+            (
+                "faithfulness",
+                faithfulness_score,
+                critique[:500] if critique else None,
+                {
+                    "raw_score": faithfulness_score,
+                    "hallucination_detected": hallucination_detected,
+                    "unsupported_claims": unsupported_claims or [],
+                    "session_id": session_id or "",
+                },
+            ),
+            (
+                "rag_context_relevance",
+                rag_context_relevance_score,
+                None,
+                {"raw_score": rag_context_relevance_score, "session_id": session_id or ""},
+            ),
+            (
+                "rag_context_precision",
+                rag_context_precision_score,
+                None,
+                {"raw_score": rag_context_precision_score, "session_id": session_id or ""},
+            ),
+            (
+                "citation_accuracy",
+                citation_accuracy_score,
+                None,
+                {
+                    "raw_score": citation_accuracy_score,
+                    "citation_mismatches": citation_mismatches or [],
+                    "session_id": session_id or "",
+                },
+            ),
+        ]
+
+        pushed = 0
+        for name, raw_val, comment, meta in metrics:
+            if raw_val is None:
+                continue
+            try:
+                normalized = round(max(0.0, min(100.0, float(raw_val))) / 100.0, 3)
+                client.create_score(
+                    name=name,
+                    value=normalized,
+                    trace_id=trace_id,
+                    comment=comment,
+                    data_type="NUMERIC",
+                    metadata=meta,
+                )
+                pushed += 1
+            except Exception as exc:
+                print(f"[Langfuse Service] Note: Could not record '{name}' score: {exc}")
+
+        if pushed > 0:
+            try:
+                client.flush()
+            except Exception:
+                pass
+        return pushed
+
+    @classmethod
     def flush(cls):
         """Flushes buffered traces and scores to Langfuse."""
         if not cls.is_enabled():

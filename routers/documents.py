@@ -10,6 +10,7 @@ from db.document_repository import DocumentRepository
 from db.tier_repository import TierRepository
 from services.llama_ocr_service import parse_pdf_async
 from services.docx_service import parse_docx_async
+from utils.error_formatter import format_graceful_error
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
@@ -98,8 +99,8 @@ async def process_document_ocr_background(
         print(f"[Document Pipeline] Doc {doc_id} successfully digitized and indexed ({len(parsed_pages)} pages).")
 
     except Exception as err:
-        err_msg = str(err)
-        print(f"[Document Pipeline] Error processing OCR/Indexing for doc {doc_id}: {err_msg}")
+        err_msg = format_graceful_error(err)
+        print(f"[Document Pipeline] Error processing OCR/Indexing for doc {doc_id}: {err}")
         DocumentRepository.update_document_status(
             doc_id,
             status="failed",
@@ -150,8 +151,8 @@ async def process_document_docx_background(
         print(f"[Document Pipeline] DOCX doc {doc_id} successfully digitized and indexed ({len(parsed_pages)} pages).")
 
     except Exception as err:
-        err_msg = str(err)
-        print(f"[Document Pipeline] Error processing DOCX/Indexing for doc {doc_id}: {err_msg}")
+        err_msg = format_graceful_error(err)
+        print(f"[Document Pipeline] Error processing DOCX/Indexing for doc {doc_id}: {err}")
         DocumentRepository.update_document_status(
             doc_id,
             status="failed",
@@ -251,6 +252,12 @@ async def upload_document(
             DocumentRepository.update_document_status(doc_id, status="digitized")
 
         final_record = DocumentRepository.get_document_by_id(doc_id) or doc_record
+        if final_record.get("status") == "failed":
+            raise HTTPException(
+                status_code=500,
+                detail=final_record.get("error_message")
+                or f"Failed to process and index '{payload.filename}'.",
+            )
         normalized_doc = normalize_doc_for_client(final_record)
 
         return {

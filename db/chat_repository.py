@@ -150,6 +150,57 @@ class ChatRepository:
             print(f"[ChatRepo] Error updating conversation title: {e}")
 
     @staticmethod
+    async def get_conversation_memory(conversation_id: str) -> Dict[str, Any]:
+        """Fetch persisted rolling summary, key-value memory_facts JSON, and summarized cutoff."""
+        default_mem = {"memory_summary": None, "memory_facts": {}, "summarized_message_count": 0}
+        client = get_supabase_client()
+        if not client or not conversation_id or not is_valid_uuid(conversation_id):
+            return default_mem
+        try:
+            res = (
+                client.table("conversations")
+                .select("memory_summary, memory_facts, summarized_message_count")
+                .eq("id", conversation_id)
+                .limit(1)
+                .execute()
+            )
+            if not res.data:
+                return default_mem
+            row = res.data[0]
+            facts = row.get("memory_facts")
+            return {
+                "memory_summary": row.get("memory_summary") or None,
+                "memory_facts": facts if isinstance(facts, dict) else {},
+                "summarized_message_count": int(row.get("summarized_message_count") or 0),
+            }
+        except Exception as e:
+            print(f"[ChatRepo] Note fetching conversation memory: {e}")
+            return default_mem
+
+    @staticmethod
+    async def update_conversation_memory(
+        conversation_id: str,
+        memory_summary: Optional[str],
+        memory_facts: Dict[str, Any],
+        summarized_message_count: int,
+    ) -> bool:
+        """Persist rolling summary and key-value memory_facts JSON into Supabase conversations."""
+        client = get_supabase_client()
+        if not client or not conversation_id or not is_valid_uuid(conversation_id):
+            return False
+        try:
+            client.table("conversations").update({
+                "memory_summary": memory_summary or "",
+                "memory_facts": sanitize_for_json(memory_facts if isinstance(memory_facts, dict) else {}),
+                "summarized_message_count": int(summarized_message_count or 0),
+                "updated_at": "now()",
+            }).eq("id", conversation_id).execute()
+            return True
+        except Exception as e:
+            print(f"[ChatRepo] Error updating conversation memory: {e}")
+            return False
+
+    @staticmethod
     async def delete_conversation(conversation_id: str, user_id: str) -> bool:
         client = get_supabase_client()
         if not client or not conversation_id or not is_valid_uuid(conversation_id):

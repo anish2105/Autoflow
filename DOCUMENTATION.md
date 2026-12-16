@@ -40,17 +40,15 @@ AutoFlow is architected with a decoupled frontend-backend model:
 |   ┌───────────────────────────────────────────────────────────────────────────┐   |
 |   │                      LANGGRAPH WORKFLOW ENGINE                            │   |
 |   │                                                                           │   |
-|   │      __start__ ────► agent_node (Gemini LLM) ───[no tools]───► __end__    │   |
-|   │                            │                                              │   |
-|   │                     [has tool_calls]                                      │   |
-|   │                            ▼                                              │   |
-|   │                       tools_node                                          │   |
-|   │            (Tavily / Calculator / Time Tool)                              │   |
-|   │                            │                                              │   |
-|   │                            └───────[ToolMessage results]──────────────────┘   |
-|   │                                                                               |
+|   │  __start__ ──► agent_node (Gemini + Fallback) ──► validator (80% gate) ──► __end__
+|   │                    │      ▲                         │                         │
+|   │             [tool_calls]  │                         └──[score < 80% loop]─────┘
+|   │                    ▼      │                                                   │
+|   │             parallel_tools_node                                               │
+|   │      (asyncio.gather + Dedup + Circuit Breaker)                               │
+|   │                                                                               │
 |   │      ┌─────────────────────────────────────────────────────────────────┐      |
-|   │      │         MemorySaver Checkpointer (Keyed by thread_id)           │      |
+|   │      │    MemorySaver Checkpointer + Async EvalService (Post-Turn)     │      |
 |   │      └─────────────────────────────────────────────────────────────────┘      |
 |   └───────────────────────────────────────────────────────────────────────────┘   |
 +-----------------------------------------------------------------------------------+
@@ -109,24 +107,32 @@ def get_gemini_llm(
 class AgentState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], add_messages]
     current_node: str
-    execution_steps: List[ExecutionStep]
+    execution_steps: Annotated[List[ExecutionStep], operator.add]
     last_tool_call: Optional[Dict[str, Any]]
     status: str
+    attempted_tool_signatures: List[str]
+    failed_tool_counts: Dict[str, int]
+    disabled_turn_tools: List[str]
+    total_tool_calls: int
+    summary: Optional[str]
+    memory_facts: Optional[Dict[str, Any]]
+    summarized_message_count: Optional[int]
+    conversation_id: Optional[str]
 ```
 - **`extract_text_content(content)`**: Normalizes message chunks (strings, lists of text dictionaries, parts) into clean Markdown strings, preventing Python `TypeError` and serialization bugs.
 
-### 4.2 Graph Topology (`agent/chatbot_graph.py`)
+### 4.2 Graph Topology & Safeguards (`agent/chatbot_graph.py`)
 1. **`START` ➔ `agent_node`**:
-   - Injects the system prompt instructing Gemini to format output with Markdown, LaTeX math formulas, tables, and code fences.
-   - Evaluates whether tool execution is necessary.
-2. **`should_continue` (Conditional Edge)**:
-   - If `AIMessage.tool_calls` is present ➔ routes to `tools_node`.
-   - If no tool calls ➔ routes to `END`.
-3. **`tools_node` ➔ `agent_node`**:
-   - Executes requested tool(s) via `ToolNode(ALL_TOOLS)`.
-   - Generates `ToolMessage` instances and loops back to `agent_node` for final response synthesis.
-4. **`memory_checkpointer` (`MemorySaver`)**:
-   - Checkpoints graph state per `thread_id`. Prior conversation turns and tool results are restored automatically across user interactions.
+   - Injects dynamic tool rules, condensed rolling summary, and any active circuit-breaker notices; invokes Gemini with automatic `gemini-2.5-flash` fallback (`invoke_llm_with_retry`).
+2. **`should_continue_agent` (Conditional Edge)**:
+   - Routes to `parallel_tools_node` when `tool_calls` are present within the turn budget (`MAX_TOOL_CALLS_PER_TURN = 12`), or straight to `validator_node` when ready or budget-capped.
+3. **`parallel_tools_node` ➔ `agent_node`**:
+   - Pre-checks tool calls for signature deduplication (`attempted_tool_signatures`), per-tool circuit breakers (`MAX_CONSECUTIVE_TOOL_FAILURES = 2`), and budget caps, executing valid tools concurrently via `asyncio.gather()`.
+4. **`validator_node` ➔ `agent_node` or `END`**:
+   - Evaluates task completeness ($\ge 80\%$ threshold) and loops up to 3 refinement iterations; paired with `recursion_limit = 16` and `synthesize_recursion_fallback()`.
+5. **`memory_checkpointer` (`MemorySaver`) + 5+5 / 5,000-Token Memory + Async `EvalService`**:
+   - Checkpoints graph state per `thread_id`; `summarize_messages_node` counts tokens with `models/gemini-embedding-2` and summarizes whenever unsummarized turns reach `5` (6th turn) or exceed `5,000` tokens, persisting `memory_summary` and always-appended `memory_facts` JSONB (`008_conversation_memory_facts.sql`) into Supabase.
+   - Once `done` emits, `EvalService` audits faithfulness, RAG context relevance/precision, and citations asynchronously into Langfuse and Supabase `run_evaluations`.
 
 ---
 
