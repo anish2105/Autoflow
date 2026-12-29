@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Play,
   Save,
@@ -7,22 +7,13 @@ import {
   History,
   Check,
   Cpu,
-  Trash2,
-  Sparkles,
-  Layers,
-  HelpCircle,
-  ChevronUp,
-  ChevronDown,
-  Copy,
-  Terminal,
-  FileCode,
-  Maximize2,
 } from 'lucide-react';
 import {
   WorkflowDefinition,
   WorkflowNode,
   WorkflowEdge,
   WorkflowNodeType,
+  isOptionalToolType,
 } from '../../types/workflow';
 import { DocumentItem } from '../../types';
 import { ToolPaletteRibbon } from './ToolPaletteRibbon';
@@ -49,10 +40,10 @@ function createDefaultWorkflow(): WorkflowDefinition {
     title: 'User Query',
     category: 'all',
     icon: 'MessageSquare',
-    x: 80,
-    y: 180,
+    x: 60,
+    y: 160,
     config: {
-      default_query: 'Artificial Intelligence and Machine Learning\nBig Data Analytics\nUser Interface Design',
+      default_query: 'Get me the list of recently funded companies in the AI domain',
     },
     status: 'idle',
   };
@@ -63,10 +54,12 @@ function createDefaultWorkflow(): WorkflowDefinition {
     title: 'AutoFlow Decision Agent',
     category: 'all',
     icon: 'Cpu',
-    x: 360,
-    y: 180,
+    x: 340,
+    y: 145,
     config: {
       system_prompt_prefix: '',
+      attached_tools: ['web_search'],
+      tool_configs: {},
     },
     status: 'idle',
   };
@@ -77,8 +70,8 @@ function createDefaultWorkflow(): WorkflowDefinition {
     title: 'Browse / Result Viewer',
     category: 'export',
     icon: 'Eye',
-    x: 640,
-    y: 180,
+    x: 670,
+    y: 160,
     config: {
       viewer_title: 'Synthesized Result View',
     },
@@ -90,11 +83,13 @@ function createDefaultWorkflow(): WorkflowDefinition {
       id: 'edge_in_agent',
       fromNodeId: 'node_input',
       toNodeId: 'node_agent',
+      edgeType: 'flow',
     },
     {
       id: 'edge_agent_out',
       fromNodeId: 'node_agent',
       toNodeId: 'node_viewer',
+      edgeType: 'flow',
     },
   ];
 
@@ -106,6 +101,70 @@ function createDefaultWorkflow(): WorkflowDefinition {
     nodes: [inputNode, agentNode, viewerNode],
     edges,
     mermaid_code: generateMermaidCode('Custom Agent Pipeline', [inputNode, agentNode, viewerNode], edges),
+  };
+}
+
+function mapNodeTypeToBackendTool(type: WorkflowNodeType): string | null {
+  switch (type) {
+    case 'rag': return 'retrieve_document_context';
+    case 'web_search': return 'web_search';
+    case 'web_scrape': return 'web_scrape';
+    case 'calculate': return 'calculate';
+    case 'time': return 'get_current_time';
+    case 'vision': return 'process_image';
+    case 'export_pdf': return 'export_chat_pdf';
+    case 'export_docx': return 'export_chat_docx';
+    case 'export_excel': return 'export_chat_excel';
+    case 'export_txt': return 'export_chat_txt';
+    default: return null;
+  }
+}
+
+export function extractWorkflowExecutionSettings(workflow: WorkflowDefinition, overridePrompt?: string) {
+  const inputNode = workflow.nodes.find((n) => n.type === 'input');
+  const agentNode = workflow.nodes.find((n) => n.type === 'agent');
+  const ragNodes = workflow.nodes.filter((n) => n.type === 'rag');
+  const scrapeNodes = workflow.nodes.filter((n) => n.type === 'web_scrape');
+
+  const prompt = (overridePrompt || '').trim() || (inputNode?.config?.default_query || '').trim();
+  const systemPromptPrefix =
+    agentNode?.config?.system_prompt_prefix || workflow.system_prompt_prefix || '';
+
+  const attachedTools: WorkflowNodeType[] = agentNode?.config?.attached_tools || [];
+  const toolConfigs = agentNode?.config?.tool_configs || {};
+
+  const allFileIds = Array.from(
+    new Set([
+      ...ragNodes.flatMap((n) => n.config?.selected_file_ids || []),
+      ...(toolConfigs.rag?.selected_file_ids || []),
+    ])
+  );
+
+  const allUrls = Array.from(
+    new Set([
+      ...scrapeNodes.flatMap((n) => n.config?.urls || []),
+      ...(toolConfigs.web_scrape?.urls || []),
+    ])
+  );
+
+  const enabledToolSet = new Set<string>(['calculate', 'get_current_time']);
+  workflow.nodes.forEach((n) => {
+    const mapped = mapNodeTypeToBackendTool(n.type);
+    if (mapped) enabledToolSet.add(mapped);
+  });
+  attachedTools.forEach((tType) => {
+    const mapped = mapNodeTypeToBackendTool(tType);
+    if (mapped) enabledToolSet.add(mapped);
+  });
+  if (allFileIds.length > 0) enabledToolSet.add('retrieve_document_context');
+  if (allUrls.length > 0) enabledToolSet.add('web_scrape');
+
+  return {
+    prompt,
+    systemPromptPrefix,
+    allFileIds,
+    allUrls,
+    enabledTools: Array.from(enabledToolSet),
   };
 }
 
@@ -122,28 +181,31 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
     return initialWorkflow || createDefaultWorkflow();
   });
 
+  const loadedWorkflowIdRef = useRef<string | null>(initialWorkflow?.id || null);
+
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [focusedAttachedTool, setFocusedAttachedTool] = useState<WorkflowNodeType | null>(null);
   const [isMermaidOpen, setIsMermaidOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
-  // Runtime Pipeline Execution & Formatted Output State (On-Screen Viewer)
   const [executionState, setExecutionState] = useState<{
     isRunning: boolean;
     streamOutput: string;
     activeStep: string | null;
     completed: boolean;
+    error: string | null;
     prompt: string;
   }>(() => {
-    const inputNode = (initialWorkflow || createDefaultWorkflow()).nodes.find((n) => n.type === 'input');
+    const init = initialWorkflow || createDefaultWorkflow();
+    const inputNode = init.nodes.find((n) => n.type === 'input');
     return {
       isRunning: false,
       streamOutput: '',
       activeStep: null,
       completed: false,
-      prompt:
-        inputNode?.config?.default_query ||
-        'Artificial Intelligence and Machine Learning\nBig Data Analytics\nUser Interface Design',
+      error: null,
+      prompt: inputNode?.config?.default_query || '',
     };
   });
 
@@ -165,35 +227,59 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
     return () => clearTimeout(timer);
   }, [currentWorkflow.name, currentWorkflow.nodes, currentWorkflow.edges]);
 
+  // Only reset workspace & execution state when switching to a DIFFERENT workflow ID (never on self-save!)
+  useEffect(() => {
+    const incomingId = initialWorkflow?.id || null;
+    if (incomingId && incomingId === loadedWorkflowIdRef.current) {
+      return;
+    }
+
+    if (initialWorkflow) {
+      loadedWorkflowIdRef.current = initialWorkflow.id;
+      setCurrentWorkflow(initialWorkflow);
+      const inputNode = initialWorkflow.nodes.find((n) => n.type === 'input');
+      setExecutionState({
+        isRunning: false,
+        streamOutput: '',
+        activeStep: null,
+        completed: false,
+        error: null,
+        prompt: inputNode?.config?.default_query || '',
+      });
+      setSelectedNodeId(null);
+      setFocusedAttachedTool(null);
+    } else if (loadedWorkflowIdRef.current !== null) {
+      loadedWorkflowIdRef.current = null;
+      const freshWf = createDefaultWorkflow();
+      setCurrentWorkflow(freshWf);
+      setSelectedNodeId(null);
+      setFocusedAttachedTool(null);
+      setExecutionState({
+        isRunning: false,
+        streamOutput: '',
+        activeStep: null,
+        completed: false,
+        error: null,
+        prompt: freshWf.nodes.find((n) => n.type === 'input')?.config?.default_query || '',
+      });
+    }
+  }, [initialWorkflow]);
+
+  const setNodeStatus = (nodeTypeFilter: (n: WorkflowNode) => boolean, status: WorkflowNode['status']) => {
+    setCurrentWorkflow((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => (nodeTypeFilter(n) ? { ...n, status } : n)),
+    }));
+  };
+
   // Execute pipeline from on-screen output node drawer or top bar button
   const handleRunExecution = async () => {
-    if (!executionState.prompt.trim() || executionState.isRunning) return;
+    if (executionState.isRunning) return;
 
-    // Automatically auto-save current workflow and prompt to database so user never has to re-type
-    handleSave();
+    const { prompt, systemPromptPrefix, allFileIds, allUrls, enabledTools } =
+      extractWorkflowExecutionSettings(currentWorkflow, executionState.prompt);
 
     const agentNode = currentWorkflow.nodes.find((n) => n.type === 'agent');
-    const ragNodes = currentWorkflow.nodes.filter((n) => n.type === 'rag');
-    const scrapeNodes = currentWorkflow.nodes.filter((n) => n.type === 'web_scrape');
-
-    const systemPromptPrefix =
-      agentNode?.config?.system_prompt_prefix || currentWorkflow.system_prompt_prefix || '';
-
-    const allFileIds = Array.from(
-      new Set(ragNodes.flatMap((n) => n.config?.selected_file_ids || []))
-    );
-
-    const allUrls = Array.from(
-      new Set(scrapeNodes.flatMap((n) => n.config?.urls || []))
-    );
-
-    const enabledTools: string[] = ['calculate', 'get_current_time'];
-    if (ragNodes.length > 0 || allFileIds.length > 0) enabledTools.push('retrieve_document_context');
-    if (currentWorkflow.nodes.some((n) => n.type === 'web_search')) enabledTools.push('web_search');
-    if (scrapeNodes.length > 0 || allUrls.length > 0) enabledTools.push('web_scrape');
-    if (currentWorkflow.nodes.some((n) => n.type === 'vision')) enabledTools.push('process_image');
-
-    // Focus output node drawer
     const outputNode =
       currentWorkflow.nodes.find((n) => n.type === 'viewer') ||
       currentWorkflow.nodes.find((n) => n.type.startsWith('export_')) ||
@@ -202,21 +288,47 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
 
     if (outputNode && selectedNodeId !== outputNode.id) {
       setSelectedNodeId(outputNode.id);
+      setFocusedAttachedTool(null);
     }
+
+    if (!prompt) {
+      setExecutionState((prev) => ({
+        ...prev,
+        error: 'Please enter a User Query / Runtime Prompt before running the workflow.',
+        activeStep: 'Missing input prompt',
+      }));
+      return;
+    }
+
+    // Save quietly before streaming (and ensure loadedWorkflowIdRef matches so useEffect won't wipe stream)
+    loadedWorkflowIdRef.current = currentWorkflow.id;
+    await handleSave();
+
+    const effectivePrompt =
+      allUrls.length > 0
+        ? `${prompt}\n\n[Target URLs provided in workflow for web_scrape: ${allUrls.join(', ')}]`
+        : prompt;
 
     setExecutionState((prev) => ({
       ...prev,
+      prompt,
       isRunning: true,
       streamOutput: '',
+      error: null,
       activeStep: 'Initializing agent graph & validator...',
       completed: false,
     }));
 
+    setNodeStatus(() => true, 'idle');
+    setNodeStatus((n) => n.type === 'input', 'completed');
+    setNodeStatus((n) => n.type === 'agent', 'running');
+
     const threadId = `wf_run_${Date.now()}`;
+    let streamErrored = false;
 
     try {
       await streamChat(
-        executionState.prompt,
+        effectivePrompt,
         [],
         threadId,
         {
@@ -224,6 +336,7 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
             setExecutionState((prev) => ({ ...prev, streamOutput: prev.streamOutput + token }));
           },
           onNodeStart: (node, label) => {
+            if (node === 'agent') setNodeStatus((n) => n.type === 'agent', 'running');
             setExecutionState((prev) => ({ ...prev, activeStep: `Running node: ${label || node}` }));
           },
           onNodeEnd: (node) => {
@@ -235,9 +348,11 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
             }
           },
           onToolStart: (toolName) => {
+            setNodeStatus((n) => mapNodeTypeToBackendTool(n.type) === toolName, 'running');
             setExecutionState((prev) => ({ ...prev, activeStep: `Executing tool: ${toolName}...` }));
           },
           onToolEnd: (toolName) => {
+            setNodeStatus((n) => mapNodeTypeToBackendTool(n.type) === toolName, 'completed');
             setExecutionState((prev) => ({ ...prev, activeStep: `Completed tool: ${toolName}` }));
           },
           onEvent: () => {},
@@ -247,8 +362,14 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
             }
           },
           onError: (err) => {
-            console.error('Run error:', err);
-            setExecutionState((prev) => ({ ...prev, activeStep: `Error: ${err}` }));
+            streamErrored = true;
+            console.error('Workflow execution error:', err);
+            setNodeStatus((n) => n.type === 'agent', 'error');
+            setExecutionState((prev) => ({
+              ...prev,
+              error: String(err),
+              activeStep: `Execution failed`,
+            }));
           },
         },
         undefined,
@@ -259,30 +380,33 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
         systemPromptPrefix
       );
 
-      setExecutionState((prev) => ({
-        ...prev,
-        completed: true,
-        activeStep: 'Execution completed successfully!',
-      }));
-
-      // Update output node to show ready status badge on canvas
-      if (outputNode) {
-        handleUpdateConfig(outputNode.id, { has_output: true });
+      if (!streamErrored) {
+        setNodeStatus((n) => n.type === 'agent' || n.type === 'viewer' || n.type.startsWith('export_'), 'completed');
+        setExecutionState((prev) => ({
+          ...prev,
+          completed: true,
+          activeStep: 'Execution completed successfully!',
+        }));
+        if (outputNode) {
+          handleUpdateConfig(outputNode.id, { ...outputNode.config, has_output: true });
+        }
       }
     } catch (err: any) {
       console.error('Execution stream failed:', err);
+      setNodeStatus((n) => n.type === 'agent', 'error');
       setExecutionState((prev) => ({
         ...prev,
-        activeStep: `Execution error: ${err.message || 'Server error'}`,
+        error: err?.message || 'Server error while running workflow',
+        activeStep: 'Execution failed',
       }));
     } finally {
       setExecutionState((prev) => ({ ...prev, isRunning: false }));
     }
   };
 
-  // Handle runtime prompt change, keeping input node config continuously synchronized
+  // Handle runtime prompt change, keeping input node config synchronized
   const handlePromptChange = (prompt: string) => {
-    setExecutionState((prev) => ({ ...prev, prompt }));
+    setExecutionState((prev) => ({ ...prev, prompt, error: null }));
     setCurrentWorkflow((prev) => ({
       ...prev,
       nodes: prev.nodes.map((n) =>
@@ -292,34 +416,6 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
       ),
     }));
   };
-
-  // Sync when prop changes (e.g. from history or switching workflows)
-  useEffect(() => {
-    if (initialWorkflow) {
-      setCurrentWorkflow(initialWorkflow);
-      const inputNode = initialWorkflow.nodes.find((n) => n.type === 'input');
-      setExecutionState((prev) => ({
-        ...prev,
-        isRunning: false,
-        streamOutput: '',
-        activeStep: null,
-        completed: false,
-        prompt: inputNode?.config?.default_query || '',
-      }));
-      setSelectedNodeId(null);
-    } else {
-      const freshWf = createDefaultWorkflow();
-      setCurrentWorkflow(freshWf);
-      setSelectedNodeId(null);
-      setExecutionState({
-        isRunning: false,
-        streamOutput: '',
-        activeStep: null,
-        completed: false,
-        prompt: freshWf.nodes.find((n) => n.type === 'input')?.config?.default_query || '',
-      });
-    }
-  }, [initialWorkflow]);
 
   const selectedNode = currentWorkflow.nodes.find((n) => n.id === selectedNodeId) || null;
 
@@ -336,16 +432,21 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
       case 'calculate': title = 'Math Calculator'; break;
       case 'time': title = 'Date & Timezones'; break;
       case 'vision': title = 'Multimodal Vision'; break;
-      case 'agent': title = 'AutoFlow Agent'; break;
+      case 'agent': title = 'AutoFlow Decision Agent'; break;
+      case 'viewer': title = 'Browse / Result Viewer'; break;
       case 'export_docx': title = 'Word Document (.docx)'; break;
       case 'export_pdf': title = 'PDF Report (.pdf)'; break;
       case 'export_excel': title = 'Excel Sheet (.xlsx)'; break;
       case 'export_txt': title = 'Plain Text (.txt)'; break;
     }
 
-    // Default position if not dropped
     const posX = x ?? 260 + Math.random() * 80;
     const posY = y ?? 140 + Math.random() * 80;
+
+    const initialConfig: Record<string, any> =
+      type === 'agent'
+        ? { system_prompt_prefix: '', attached_tools: [], tool_configs: {} }
+        : {};
 
     const newNode: WorkflowNode = {
       id: newId,
@@ -355,7 +456,7 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
       icon: 'Tool',
       x: posX,
       y: posY,
-      config: {},
+      config: initialConfig,
       status: 'idle',
     };
 
@@ -365,9 +466,56 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
     }));
 
     setSelectedNodeId(newId);
+    setFocusedAttachedTool(null);
   };
 
-  // Node updates
+  // Attach / Detach tools inside an LLM Agent node's Tool Box
+  const handleAttachToolToAgent = (agentNodeId: string, toolType: WorkflowNodeType) => {
+    if (!isOptionalToolType(toolType)) return;
+    setCurrentWorkflow((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => {
+        if (n.id !== agentNodeId) return n;
+        const existing: WorkflowNodeType[] = n.config?.attached_tools || [];
+        if (existing.includes(toolType)) return n;
+        return {
+          ...n,
+          config: {
+            ...n.config,
+            attached_tools: [...existing, toolType],
+          },
+        };
+      }),
+    }));
+    setSelectedNodeId(agentNodeId);
+    setFocusedAttachedTool(toolType);
+  };
+
+  const handleDetachToolFromAgent = (agentNodeId: string, toolType: WorkflowNodeType) => {
+    setCurrentWorkflow((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => {
+        if (n.id !== agentNodeId) return n;
+        const existing: WorkflowNodeType[] = n.config?.attached_tools || [];
+        return {
+          ...n,
+          config: {
+            ...n.config,
+            attached_tools: existing.filter((t) => t !== toolType),
+          },
+        };
+      }),
+    }));
+    if (focusedAttachedTool === toolType) {
+      setFocusedAttachedTool(null);
+    }
+  };
+
+  const handleSelectAttachedTool = (agentNodeId: string, toolType: WorkflowNodeType) => {
+    setSelectedNodeId(agentNodeId);
+    setFocusedAttachedTool(toolType);
+  };
+
   const handleUpdateNodes = (newNodes: WorkflowNode[]) => {
     setCurrentWorkflow((prev) => ({
       ...prev,
@@ -390,6 +538,7 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
     }));
     if (selectedNodeId === nodeId) {
       setSelectedNodeId(null);
+      setFocusedAttachedTool(null);
     }
   };
 
@@ -401,9 +550,14 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
   };
 
   const handleUpdateConfig = (nodeId: string, updatedConfig: Record<string, any>) => {
+    const targetNode = currentWorkflow.nodes.find((n) => n.id === nodeId);
+    if (targetNode?.type === 'input' && updatedConfig.default_query !== undefined) {
+      setExecutionState((prev) => ({ ...prev, prompt: updatedConfig.default_query, error: null }));
+    }
+
     setCurrentWorkflow((prev) => {
-      const targetNode = prev.nodes.find((n) => n.id === nodeId);
-      const isAgent = targetNode?.type === 'agent';
+      const target = prev.nodes.find((n) => n.id === nodeId);
+      const isAgent = target?.type === 'agent';
       return {
         ...prev,
         system_prompt_prefix:
@@ -422,33 +576,32 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
     }));
   };
 
-  // Save workflow (persists query, agent prompt prefix, tool configs, and node DAG to DB)
   const handleSave = async (overrideWorkflow?: WorkflowDefinition) => {
     setIsSaving(true);
     setSaveSuccess(false);
 
     const baseWorkflow = overrideWorkflow || currentWorkflow;
 
-    // Ensure input node always contains the latest runtime query prompt
     const updatedNodes = baseWorkflow.nodes.map((n) => {
       if (n.type === 'input') {
+        const syncedQuery = executionState.prompt.trim()
+          ? executionState.prompt
+          : n.config?.default_query || '';
         return {
           ...n,
           config: {
             ...n.config,
-            default_query: executionState.prompt || n.config?.default_query || '',
+            default_query: syncedQuery,
           },
         };
       }
       return n;
     });
 
-    // Ensure agent node and top-level workflow share the latest custom system prompt prefix
     const agentNode = updatedNodes.find((n) => n.type === 'agent');
     const systemPrefix =
       agentNode?.config?.system_prompt_prefix || baseWorkflow.system_prompt_prefix || '';
 
-    // Sync mermaid code
     const mermaid = generateMermaidCode(
       baseWorkflow.name,
       updatedNodes,
@@ -465,15 +618,30 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
     try {
       if (onSaveWorkflow) {
         const saved = await onSaveWorkflow(payload);
-        setCurrentWorkflow(saved);
+        loadedWorkflowIdRef.current = saved.id;
+        setCurrentWorkflow((prev) => ({
+          ...saved,
+          // Preserve live runtime node statuses if currently running
+          nodes: saved.nodes.map((sn) => {
+            const localMatch = prev.nodes.find((ln) => ln.id === sn.id);
+            return localMatch?.status ? { ...sn, status: localMatch.status } : sn;
+          }),
+        }));
       } else {
-        // Fallback direct API save
         try {
           const res = await createWorkflowApi(payload);
-          if (res) setCurrentWorkflow(res.workflow || res);
+          if (res) {
+            const saved = res.workflow || res;
+            loadedWorkflowIdRef.current = saved.id;
+            setCurrentWorkflow(saved);
+          }
         } catch {
           const res = await updateWorkflowApi(payload.id, payload);
-          if (res) setCurrentWorkflow(res.workflow || res);
+          if (res) {
+            const saved = res.workflow || res;
+            loadedWorkflowIdRef.current = saved.id;
+            setCurrentWorkflow(saved);
+          }
         }
       }
 
@@ -488,43 +656,22 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
 
   const handleResetCanvas = () => {
     const freshWf = createDefaultWorkflow();
+    loadedWorkflowIdRef.current = freshWf.id;
     setCurrentWorkflow(freshWf);
     setSelectedNodeId(null);
+    setFocusedAttachedTool(null);
     setExecutionState({
       isRunning: false,
       streamOutput: '',
       activeStep: null,
       completed: false,
+      error: null,
       prompt: freshWf.nodes.find((n) => n.type === 'input')?.config?.default_query || '',
     });
     if (onNewWorkflow) {
       onNewWorkflow();
     }
   };
-
-  const liveMermaidString = generateMermaidCode(
-    currentWorkflow.name,
-    currentWorkflow.nodes,
-    currentWorkflow.edges
-  );
-
-  const liveJsonString = JSON.stringify(
-    {
-      name: currentWorkflow.name,
-      nodes: currentWorkflow.nodes.map((n) => ({
-        id: n.id,
-        type: n.type,
-        title: n.title,
-        config: n.config,
-      })),
-      edges: currentWorkflow.edges.map((e) => ({
-        from: e.fromNodeId,
-        to: e.toNodeId,
-      })),
-    },
-    null,
-    2
-  );
 
   return (
     <div
@@ -538,7 +685,7 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
         overflow: 'hidden',
       }}
     >
-      {/* 1. Alteryx-Style Studio Top Action Bar */}
+      {/* Top Studio Bar */}
       <div
         style={{
           height: '52px',
@@ -551,7 +698,6 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
           zIndex: 30,
         }}
       >
-        {/* Left: Workflow Title & Info */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <div
             style={{
@@ -601,7 +747,6 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
           </div>
         </div>
 
-        {/* Right: Studio Action Buttons */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           {onOpenHistory && (
             <button
@@ -691,17 +836,8 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
           </button>
 
           <button
-            onClick={() => {
-              const outputNode =
-                currentWorkflow.nodes.find((n) => n.type === 'viewer') ||
-                currentWorkflow.nodes.find((n) => n.type.startsWith('export_')) ||
-                currentWorkflow.nodes.find((n) => n.type === 'agent') ||
-                null;
-              if (outputNode) {
-                setSelectedNodeId(outputNode.id);
-              }
-              handleRunExecution();
-            }}
+            onClick={handleRunExecution}
+            disabled={executionState.isRunning}
             className="pill-button-primary"
             style={{
               padding: '6px 16px',
@@ -709,37 +845,49 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
               display: 'flex',
               alignItems: 'center',
               gap: '6px',
+              opacity: executionState.isRunning ? 0.65 : 1,
             }}
           >
             <Play size={14} />
-            <span>Run Workflow</span>
+            <span>{executionState.isRunning ? 'Running...' : 'Run Workflow'}</span>
           </button>
         </div>
       </div>
 
-      {/* 2. Tool Palette Ribbon (Alteryx Categorized Tabs) */}
+      {/* Tool Palette Ribbon */}
       <ToolPaletteRibbon onAddNode={handleAddNode} />
 
-      {/* 3. Main Studio Workspace */}
+      {/* Main Studio Workspace */}
       <div style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
         <WorkflowCanvas
           nodes={currentWorkflow.nodes}
           edges={currentWorkflow.edges}
           selectedNodeId={selectedNodeId}
-          onSelectNode={(node) => setSelectedNodeId(node?.id || null)}
+          onSelectNode={(node) => {
+            setSelectedNodeId(node?.id || null);
+            setFocusedAttachedTool(null);
+          }}
           onUpdateNodes={handleUpdateNodes}
           onUpdateEdges={handleUpdateEdges}
           onDeleteNode={handleDeleteNode}
           onDeleteEdge={handleDeleteEdge}
           onAddNode={handleAddNode}
+          onAttachToolToAgent={handleAttachToolToAgent}
+          onDetachToolFromAgent={handleDetachToolFromAgent}
+          onSelectAttachedTool={handleSelectAttachedTool}
         />
 
-        {/* 4. Slide-over Output & Node Configuration Drawer (On-Screen Execution) */}
+        {/* Slide-over Output & Node Configuration Drawer */}
         <WorkflowNodeDrawer
           node={selectedNode}
-          onClose={() => setSelectedNodeId(null)}
-          onUpdateConfig={handleConfigChangeWrapper}
-          onUpdateTitle={handleTitleChangeWrapper}
+          focusedAttachedTool={focusedAttachedTool}
+          onFocusAttachedTool={setFocusedAttachedTool}
+          onClose={() => {
+            setSelectedNodeId(null);
+            setFocusedAttachedTool(null);
+          }}
+          onUpdateConfig={handleUpdateConfig}
+          onUpdateTitle={handleUpdateTitle}
           documents={documents}
           onUploadDocument={onUploadDocument}
           workflow={currentWorkflow}
@@ -750,7 +898,7 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
         />
       </div>
 
-      {/* 5. Mermaid Diagram Modal */}
+      {/* Mermaid Diagram Modal */}
       <MermaidCodeModal
         isOpen={isMermaidOpen}
         onClose={() => setIsMermaidOpen(false)}
@@ -760,12 +908,4 @@ export const AgentBuilderPanel: React.FC<AgentBuilderPanelProps> = ({
       />
     </div>
   );
-
-  function handleConfigChangeWrapper(nodeId: string, updatedConfig: Record<string, any>) {
-    handleUpdateConfig(nodeId, updatedConfig);
-  }
-
-  function handleTitleChangeWrapper(nodeId: string, newTitle: string) {
-    handleUpdateTitle(nodeId, newTitle);
-  }
 };

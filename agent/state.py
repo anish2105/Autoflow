@@ -99,6 +99,7 @@ class AgentState(TypedDict):
 
     # 10. Trusted Document RAG context (injected from chat state)
     selected_file_ids: Optional[List[str]]
+    rag_namespace: Optional[str]
     retrieved_chunks: Optional[List[Dict[str, Any]]]
 
     # 11. Custom workflow configuration (Agent Builder)

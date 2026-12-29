@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Sparkles,
   Eye,
+  Cpu,
 } from 'lucide-react';
 import { ToolPaletteItem, WorkflowCategory } from '../../types/workflow';
 
@@ -29,6 +30,16 @@ export const PALETTE_TOOLS: ToolPaletteItem[] = [
     icon: 'MessageSquare',
     color: '#0D3273',
     badge: 'Trigger'
+  },
+  {
+    type: 'agent',
+    title: 'LLM Agent',
+    category: 'all',
+    categoryLabel: 'Agent',
+    description: 'Primary LLM decision & synthesizer node with built-in optional tool box',
+    icon: 'Cpu',
+    color: '#0D3273',
+    badge: 'LLM'
   },
   {
     type: 'rag',
@@ -173,6 +184,7 @@ export const ToolPaletteRibbon: React.FC<ToolPaletteRibbonProps> = ({ onAddNode 
       case 'FileEdit': return <FileEdit size={18} color={color} />;
       case 'Eye': return <Eye size={18} color={color} />;
       case 'MessageSquare': return <MessageSquare size={18} color={color} />;
+      case 'Cpu': return <Cpu size={18} color={color} />;
       default: return <Sparkles size={18} color={color} />;
     }
   };

@@ -5,7 +5,7 @@ import { ChatPanel } from './components/Chat/ChatPanel';
 import { GraphPanel } from './components/Graph/GraphPanel';
 import { LandingPage } from './components/Landing/LandingPage';
 import { DocumentsPanel } from './components/Documents/DocumentsPanel';
-import { AgentBuilderPanel } from './components/AgentBuilder/AgentBuilderPanel';
+import { AgentBuilderPanel, extractWorkflowExecutionSettings } from './components/AgentBuilder/AgentBuilderPanel';
 import { ToolsPanel } from './components/Tools/ToolsPanel';
 import { AceDashboard } from './components/Admin/AceDashboard';
 import { UpgradeRequestModal } from './components/Common/UpgradeRequestModal';
@@ -543,12 +543,13 @@ export const App: React.FC = () => {
       // 2. Fetch remote workflows from Supabase backend
       try {
         const remote = await fetchUserWorkflowsApi();
-        if (remote && Array.isArray(remote) && remote.length > 0) {
-          setWorkflows(remote);
+        const remoteList = Array.isArray(remote) ? remote : (remote?.workflows || []);
+        if (remoteList.length > 0) {
+          setWorkflows(remoteList);
           const userKey = getWorkflowsStorageKey(user?.id);
-          localStorage.setItem(userKey, JSON.stringify(remote));
+          localStorage.setItem(userKey, JSON.stringify(remoteList));
           if (!activeWorkflowId) {
-            setActiveWorkflowId(remote[0].id);
+            setActiveWorkflowId(remoteList[0].id);
           }
         }
       } catch (err) {
@@ -638,13 +639,21 @@ export const App: React.FC = () => {
   };
 
   const handleExecuteWorkflowInChat = async (prompt: string, workflow: WorkflowDefinition) => {
+    const {
+      prompt: resolvedPrompt,
+      systemPromptPrefix,
+      allFileIds,
+      allUrls,
+      enabledTools,
+    } = extractWorkflowExecutionSettings(workflow, prompt);
+
+    const effectivePrompt =
+      allUrls.length > 0
+        ? `${resolvedPrompt}\n\n[Target URLs provided in workflow for web_scrape: ${allUrls.join(', ')}]`
+        : resolvedPrompt;
+
     const newSession = createNewSession();
     newSession.title = workflow.name;
-    const agentNode = workflow.nodes.find(n => n.type === 'agent');
-    const systemPromptPrefix = agentNode?.config?.system_prompt_prefix || workflow.system_prompt_prefix || '';
-    const ragNodes = workflow.nodes.filter(n => n.type === 'rag');
-    const allFileIds = Array.from(new Set(ragNodes.flatMap(n => n.config?.selected_file_ids || [])));
-
     newSession.selectedFileIds = allFileIds;
 
     setSessions(prev => [newSession, ...prev]);
@@ -655,7 +664,7 @@ export const App: React.FC = () => {
     const userMessage: ChatMessage = {
       id: Math.random().toString(36).substring(7),
       role: 'user',
-      content: prompt,
+      content: effectivePrompt,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       selectedFileIds: allFileIds.length > 0 ? allFileIds : undefined,
     };
@@ -679,11 +688,13 @@ export const App: React.FC = () => {
     );
 
     await executeChatStream({
-      promptText: prompt,
+      promptText: effectivePrompt,
       historyMessages: [],
       targetThreadId: newSession.threadId,
+      targetSessionId: newSession.id,
       assistantPlaceholderId,
       targetFileIds: allFileIds,
+      targetTools: enabledTools,
       systemPromptPrefix,
     });
   };
@@ -972,8 +983,10 @@ export const App: React.FC = () => {
     promptText,
     historyMessages,
     targetThreadId,
+    targetSessionId,
     assistantPlaceholderId,
     targetFileIds,
+    targetTools,
     imageData,
     mimeType,
     systemPromptPrefix,
@@ -981,12 +994,15 @@ export const App: React.FC = () => {
     promptText: string;
     historyMessages: ChatMessage[];
     targetThreadId: string;
+    targetSessionId?: string;
     assistantPlaceholderId: string;
     targetFileIds: string[];
+    targetTools?: string[];
     imageData?: string;
     mimeType?: string;
     systemPromptPrefix?: string;
   }) => {
+    let currentSessionId = targetSessionId || activeSession.id;
     setIsStreaming(true);
     setActiveNode('__start__');
     setActiveTool(null);
@@ -1014,7 +1030,7 @@ export const App: React.FC = () => {
           accumulatedContent += token;
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? {
                     ...s,
                     messages: s.messages.map(m =>
@@ -1040,7 +1056,7 @@ export const App: React.FC = () => {
           currentToolCalls.push(newTool);
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? {
                     ...s,
                     messages: s.messages.map(m =>
@@ -1080,7 +1096,7 @@ export const App: React.FC = () => {
           }
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? {
                     ...s,
                     messages: s.messages.map(m =>
@@ -1096,7 +1112,7 @@ export const App: React.FC = () => {
         onValidationResult: (validation) => {
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? {
                     ...s,
                     messages: s.messages.map(m =>
@@ -1112,17 +1128,19 @@ export const App: React.FC = () => {
         onEvent: (event) => {
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? { ...s, events: [...s.events, event] }
                 : s
             )
           );
         },
         onThreadAssigned: (assignedThreadId: string) => {
-          if (assignedThreadId && assignedThreadId !== activeSession.id) {
+          if (assignedThreadId && assignedThreadId !== currentSessionId) {
+            const prevId = currentSessionId;
+            currentSessionId = assignedThreadId;
             setSessions(prev =>
               prev.map(s =>
-                s.id === activeSession.id
+                s.id === prevId
                   ? { ...s, id: assignedThreadId, threadId: assignedThreadId }
                   : s
               )
@@ -1142,7 +1160,7 @@ export const App: React.FC = () => {
           const resolvedText = accumulatedContent || finalContent || '';
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? {
                     ...s,
                     messages: s.messages.map(m =>
@@ -1159,8 +1177,9 @@ export const App: React.FC = () => {
                 : s
             )
           );
+          const sessionSnapshot = currentSessionId;
           setTimeout(() => {
-            loadSessionHistory(activeSession.id, true);
+            loadSessionHistory(sessionSnapshot, true);
           }, 600);
         },
         onError: (err) => {
@@ -1173,7 +1192,7 @@ export const App: React.FC = () => {
               : `**Execution Error:** ${err}`;
           setSessions(prev =>
             prev.map(s =>
-              s.id === activeSession.id
+              s.id === currentSessionId
                 ? {
                     ...s,
                     messages: s.messages.map(m =>
@@ -1197,7 +1216,7 @@ export const App: React.FC = () => {
       abortController.signal,
       imageData,
       mimeType,
-      tools.filter(t => t.enabled).map(t => t.id),
+      targetTools ?? tools.filter(t => t.enabled).map(t => t.id),
       targetFileIds,
       systemPromptPrefix
     );

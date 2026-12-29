@@ -26,14 +26,24 @@ import {
   CheckCircle2,
   Download,
   Copy,
+  AlertCircle,
+  Wrench,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { WorkflowNode, WorkflowDefinition } from '../../types/workflow';
+import {
+  WorkflowNode,
+  WorkflowNodeType,
+  WorkflowDefinition,
+  OPTIONAL_TOOL_NODE_TYPES,
+} from '../../types/workflow';
 import { DocumentItem } from '../../types';
+import { generateExport, triggerFileDownload } from '../../services/api';
 
 interface WorkflowNodeDrawerProps {
   node: WorkflowNode | null;
+  focusedAttachedTool?: WorkflowNodeType | null;
+  onFocusAttachedTool?: (toolType: WorkflowNodeType | null) => void;
   onClose: () => void;
   onUpdateConfig: (nodeId: string, updatedConfig: Record<string, any>) => void;
   onUpdateTitle: (nodeId: string, title: string) => void;
@@ -46,6 +56,7 @@ interface WorkflowNodeDrawerProps {
     streamOutput: string;
     activeStep: string | null;
     completed: boolean;
+    error?: string | null;
     prompt: string;
   };
   onPromptChange?: (prompt: string) => void;
@@ -78,6 +89,8 @@ const PRESET_SYSTEM_PROMPTS = [
 
 export const WorkflowNodeDrawer: React.FC<WorkflowNodeDrawerProps> = ({
   node,
+  focusedAttachedTool,
+  onFocusAttachedTool,
   onClose,
   onUpdateConfig,
   onUpdateTitle,
@@ -92,6 +105,7 @@ export const WorkflowNodeDrawer: React.FC<WorkflowNodeDrawerProps> = ({
   const [newUrl, setNewUrl] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [exportingId, setExportingId] = useState<string | null>(null);
 
   if (!node) return null;
 
@@ -354,6 +368,231 @@ export const WorkflowNodeDrawer: React.FC<WorkflowNodeDrawerProps> = ({
                 ))}
               </div>
             </div>
+
+            {/* Attached Optional LLM Tools Manager & Inline Config */}
+            {(() => {
+              const attachedTools: WorkflowNodeType[] = node.config.attached_tools || [];
+              const toolConfigs: Record<string, Record<string, any>> = node.config.tool_configs || {};
+
+              const toolLabelMap: Record<string, string> = {
+                web_search: 'Web Search (Tavily)',
+                rag: 'Document Scope (RAG)',
+                web_scrape: 'Web Scraper (Firecrawl)',
+                calculate: 'Math Calculator',
+                time: 'Date & Timezones',
+                vision: 'Multimodal Vision',
+              };
+
+              const toggleAttachedTool = (tType: WorkflowNodeType) => {
+                const exists = attachedTools.includes(tType);
+                const next = exists
+                  ? attachedTools.filter((t) => t !== tType)
+                  : [...attachedTools, tType];
+                handleConfigChange('attached_tools', next);
+                if (!exists && onFocusAttachedTool) {
+                  onFocusAttachedTool(tType);
+                } else if (exists && focusedAttachedTool === tType && onFocusAttachedTool) {
+                  onFocusAttachedTool(null);
+                }
+              };
+
+              const updateAttachedToolConfig = (tType: WorkflowNodeType, patch: Record<string, any>) => {
+                handleConfigChange('tool_configs', {
+                  ...toolConfigs,
+                  [tType]: {
+                    ...(toolConfigs[tType] || {}),
+                    ...patch,
+                  },
+                });
+              };
+
+              return (
+                <div
+                  style={{
+                    border: '1px dashed rgba(2, 132, 199, 0.35)',
+                    borderRadius: '10px',
+                    padding: '12px 14px',
+                    background: 'rgba(240, 249, 255, 0.55)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#0369A1', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Wrench size={14} />
+                      Attached Optional LLM Tools
+                    </span>
+                    <span style={{ fontSize: '0.68rem', color: 'var(--text-tertiary)' }}>
+                      Triggered autonomously
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {OPTIONAL_TOOL_NODE_TYPES.map((tType) => {
+                      const active = attachedTools.includes(tType);
+                      const isFocused = focusedAttachedTool === tType;
+                      return (
+                        <button
+                          key={tType}
+                          type="button"
+                          onClick={() => toggleAttachedTool(tType)}
+                          style={{
+                            fontSize: '0.72rem',
+                            fontWeight: 600,
+                            padding: '5px 9px',
+                            borderRadius: '6px',
+                            background: active ? '#0284C7' : '#FFFFFF',
+                            color: active ? '#FFFFFF' : 'var(--text-secondary)',
+                            border: isFocused
+                              ? '2px solid #0D3273'
+                              : active
+                              ? '1px solid #0284C7'
+                              : '1px dashed var(--border-subtle)',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}
+                        >
+                          {active && <Check size={11} />}
+                          <span>{toolLabelMap[tType] || tType}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Inline RAG file selector when RAG is attached */}
+                  {attachedTools.includes('rag') && (
+                    <div
+                      style={{
+                        borderTop: '1px solid rgba(2, 132, 199, 0.2)',
+                        paddingTop: '10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#2563EB' }}>
+                        RAG Document Scope ({(toolConfigs.rag?.selected_file_ids || []).length} selected)
+                      </div>
+                      <div style={{ maxHeight: '130px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {documents.length === 0 ? (
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-tertiary)' }}>
+                            No documents uploaded yet. Upload in Documents panel or add a Document Scope node.
+                          </div>
+                        ) : (
+                          documents.map((doc) => {
+                            const selectedIds: string[] = toolConfigs.rag?.selected_file_ids || [];
+                            const checked = selectedIds.includes(doc.id);
+                            return (
+                              <label
+                                key={doc.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  fontSize: '0.74rem',
+                                  cursor: 'pointer',
+                                  padding: '4px 6px',
+                                  borderRadius: '6px',
+                                  background: checked ? 'rgba(37, 99, 235, 0.08)' : '#FFFFFF',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => {
+                                    const nextIds = checked
+                                      ? selectedIds.filter((id) => id !== doc.id)
+                                      : [...selectedIds, doc.id];
+                                    updateAttachedToolConfig('rag', { selected_file_ids: nextIds });
+                                  }}
+                                />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {doc.name}
+                                </span>
+                              </label>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline Web Scraper URLs when web_scrape is attached */}
+                  {attachedTools.includes('web_scrape') && (
+                    <div
+                      style={{
+                        borderTop: '1px solid rgba(2, 132, 199, 0.2)',
+                        paddingTop: '10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#EA580C' }}>
+                        Target URLs for Web Scraper
+                      </div>
+                      <div style={{ display: 'flex', gap: '6px' }}>
+                        <input
+                          type="url"
+                          placeholder="https://example.com"
+                          value={newUrl}
+                          onChange={(e) => setNewUrl(e.target.value)}
+                          style={{
+                            flex: 1,
+                            padding: '6px 8px',
+                            borderRadius: '6px',
+                            border: '1px solid var(--border-subtle)',
+                            fontSize: '0.75rem',
+                            background: '#FFFFFF',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!newUrl.trim()) return;
+                            const urls: string[] = toolConfigs.web_scrape?.urls || [];
+                            if (!urls.includes(newUrl.trim())) {
+                              updateAttachedToolConfig('web_scrape', { urls: [...urls, newUrl.trim()] });
+                            }
+                            setNewUrl('');
+                          }}
+                          style={{
+                            padding: '6px 10px',
+                            borderRadius: '6px',
+                            background: '#EA580C',
+                            color: '#FFFFFF',
+                            border: 'none',
+                            fontSize: '0.72rem',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Add
+                        </button>
+                      </div>
+                      {(toolConfigs.web_scrape?.urls || []).map((u: string, i: number) => (
+                        <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', background: '#FFFFFF', padding: '4px 6px', borderRadius: '6px' }}>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '280px' }}>{u}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const urls: string[] = toolConfigs.web_scrape?.urls || [];
+                              updateAttachedToolConfig('web_scrape', { urls: urls.filter((_, idx) => idx !== i) });
+                            }}
+                            style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#94A3B8' }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Validator Gate Status */}
             <div
@@ -895,8 +1134,32 @@ export const WorkflowNodeDrawer: React.FC<WorkflowNodeDrawerProps> = ({
               </button>
             </div>
 
+            {/* Execution Error Alert */}
+            {executionState?.error && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '8px',
+                  padding: '12px 14px',
+                  borderRadius: '8px',
+                  background: 'rgba(220, 38, 38, 0.08)',
+                  border: '1px solid rgba(220, 38, 38, 0.35)',
+                  fontSize: '0.78rem',
+                  color: '#B91C1C',
+                  lineHeight: 1.45,
+                }}
+              >
+                <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <div>
+                  <div style={{ fontWeight: 700, marginBottom: '2px' }}>Workflow Execution Issue</div>
+                  <div>{executionState.error}</div>
+                </div>
+              </div>
+            )}
+
             {/* Execution Step / Progress Indicator */}
-            {executionState?.activeStep && (
+            {executionState?.activeStep && !executionState?.error && (
               <div
                 style={{
                   display: 'flex',
@@ -1116,34 +1379,55 @@ export const WorkflowNodeDrawer: React.FC<WorkflowNodeDrawerProps> = ({
                   </span>
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                  {exportNodes.map((exp) => (
-                    <button
-                      key={exp.id}
-                      type="button"
-                      onClick={() =>
-                        handleDownloadTxt(
-                          `${(exp.config.export_title || 'AutoFlow_Export').replace(/\s+/g, '_')}.txt`,
-                          executionState.streamOutput
-                        )
-                      }
-                      style={{
-                        padding: '5px 10px',
-                        borderRadius: '6px',
-                        background: '#16A34A',
-                        color: '#FFFFFF',
-                        border: 'none',
-                        fontSize: '0.74rem',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                      }}
-                    >
-                      <Download size={12} />
-                      <span>{exp.title}</span>
-                    </button>
-                  ))}
+                  {exportNodes.map((exp) => {
+                    const fmtMap: Record<string, 'pdf' | 'docx' | 'xlsx' | 'txt'> = {
+                      export_pdf: 'pdf',
+                      export_docx: 'docx',
+                      export_excel: 'xlsx',
+                      export_txt: 'txt',
+                    };
+                    const fmt = fmtMap[exp.type] || 'txt';
+                    const isExporting = exportingId === exp.id;
+                    return (
+                      <button
+                        key={exp.id}
+                        type="button"
+                        disabled={isExporting}
+                        onClick={async () => {
+                          try {
+                            setExportingId(exp.id);
+                            const title = exp.config.export_title || exp.title || 'AutoFlow_Export';
+                            const res = await generateExport(fmt, executionState.streamOutput, title);
+                            triggerFileDownload(res.download_url, res.filename);
+                          } catch {
+                            handleDownloadTxt(
+                              `${(exp.config.export_title || 'AutoFlow_Export').replace(/\s+/g, '_')}.txt`,
+                              executionState.streamOutput
+                            );
+                          } finally {
+                            setExportingId(null);
+                          }
+                        }}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: '6px',
+                          background: '#16A34A',
+                          color: '#FFFFFF',
+                          border: 'none',
+                          fontSize: '0.74rem',
+                          fontWeight: 600,
+                          cursor: isExporting ? 'wait' : 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          opacity: isExporting ? 0.7 : 1,
+                        }}
+                      >
+                        {isExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                        <span>{isExporting ? 'Generating...' : exp.title}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}

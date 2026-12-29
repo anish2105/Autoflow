@@ -67,4 +67,8 @@ blogs/
 .ruff_cache/
 .pylint.d/
 
+# EnterpriseRAG-Bench scripts, local dataset & generated reports
+benchmark/
+benchmark_data/
+
 

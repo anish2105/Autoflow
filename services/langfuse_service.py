@@ -259,6 +259,70 @@ class LangfuseService:
         return pushed
 
     @classmethod
+    def record_benchmark_scores(
+        cls,
+        trace_id: str,
+        answer_correctness_score: Optional[float] = None,
+        recall_at_5: Optional[float] = None,
+        recall_at_10: Optional[float] = None,
+        recall_at_20: Optional[float] = None,
+        precision_at_5: Optional[float] = None,
+        precision_at_10: Optional[float] = None,
+        mrr: Optional[float] = None,
+        comment: Optional[str] = None,
+        session_id: Optional[str] = None,
+        category: Optional[str] = None,
+    ) -> int:
+        """
+        Records benchmark retrieval and reference-answer evaluation scores (0.0..1.0)
+        onto an existing Langfuse trace and flushes immediately.
+        """
+        if not cls.is_enabled() or not trace_id:
+            return 0
+        client = cls.get_client()
+        if not client:
+            return 0
+
+        entries = [
+            (
+                "answer_correctness",
+                (answer_correctness_score / 100.0) if answer_correctness_score is not None else None,
+                comment[:500] if comment else None,
+            ),
+            ("recall_at_5", recall_at_5, None),
+            ("recall_at_10", recall_at_10, None),
+            ("recall_at_20", recall_at_20, None),
+            ("precision_at_5", precision_at_5, None),
+            ("precision_at_10", precision_at_10, None),
+            ("mrr", mrr, None),
+        ]
+
+        pushed = 0
+        for name, val, note in entries:
+            if val is None:
+                continue
+            try:
+                bounded = round(max(0.0, min(1.0, float(val))), 4)
+                client.create_score(
+                    name=name,
+                    value=bounded,
+                    trace_id=trace_id,
+                    comment=note,
+                    data_type="NUMERIC",
+                    metadata={
+                        "session_id": session_id or "",
+                        "category": category or "",
+                    },
+                )
+                pushed += 1
+            except Exception as exc:
+                print(f"[Langfuse Service] Note: Could not record benchmark score '{name}': {exc}")
+
+        if pushed > 0:
+            cls.flush()
+        return pushed
+
+    @classmethod
     def flush(cls):
         """Flushes buffered traces and scores to Langfuse."""
         if not cls.is_enabled():

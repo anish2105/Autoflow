@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, Copy, Check, Code, GitFork } from 'lucide-react';
-import { WorkflowNode, WorkflowEdge } from '../../types/workflow';
+import { WorkflowNode, WorkflowEdge, isOptionalToolType } from '../../types/workflow';
 
 interface MermaidCodeModalProps {
   isOpen: boolean;
@@ -21,7 +21,10 @@ export function generateMermaidCode(workflowName: string, nodes: WorkflowNode[],
     const title = sanitize(node.title);
     let label = title;
     if (node.type === 'agent') {
-      label = `${title}<br/>(Validator 80% Gate)`;
+      const attached = node.config.attached_tools || [];
+      label = attached.length > 0
+        ? `${title}<br/>(Validator 80% Gate • ${attached.length} tool${attached.length === 1 ? '' : 's'})`
+        : `${title}<br/>(Validator 80% Gate)`;
     } else if (node.type === 'rag') {
       const count = (node.config.selected_file_ids || []).length;
       label = `${title}<br/>(${count} doc${count === 1 ? '' : 's'})`;
@@ -42,16 +45,38 @@ export function generateMermaidCode(workflowName: string, nodes: WorkflowNode[],
     } else {
       code += `  ${node.id}["⚙️ ${label}"]\n`;
     }
+
+    // Attached toolbox items inside LLM node
+    if (node.type === 'agent' && Array.isArray(node.config.attached_tools)) {
+      node.config.attached_tools.forEach((toolType) => {
+        const subId = `${node.id}_tool_${toolType}`;
+        code += `  ${subId}["🔧 ${toolType}"]\n`;
+        code += `  ${node.id} -.->|optional tool| ${subId}\n`;
+      });
+    }
   });
 
   code += `\n`;
 
-  // Edges
+  // Edges (dotted -.-> for optional LLM-triggered tool connections)
   if (edges.length === 0) {
     code += `  %% No connections wired yet\n`;
   } else {
     edges.forEach((edge) => {
-      code += `  ${edge.fromNodeId} --> ${edge.toNodeId}\n`;
+      const fromNode = nodes.find((n) => n.id === edge.fromNodeId);
+      const toNode = nodes.find((n) => n.id === edge.toNodeId);
+      const isToolEdge =
+        edge.edgeType === 'tool' ||
+        (fromNode && toNode && (
+          (fromNode.type === 'agent' && isOptionalToolType(toNode.type)) ||
+          (toNode.type === 'agent' && isOptionalToolType(fromNode.type))
+        ));
+
+      if (isToolEdge) {
+        code += `  ${edge.fromNodeId} -.->|optional tool| ${edge.toNodeId}\n`;
+      } else {
+        code += `  ${edge.fromNodeId} --> ${edge.toNodeId}\n`;
+      }
     });
   }
 

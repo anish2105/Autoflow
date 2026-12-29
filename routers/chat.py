@@ -67,6 +67,8 @@ def _build_turn_input_payload(
             payload["conversation_id"] = conversation_id
         if request.selected_file_ids is not None:
             payload["selected_file_ids"] = request.selected_file_ids
+        if request.rag_namespace is not None:
+            payload["rag_namespace"] = request.rag_namespace
         if request.enabled_tools is not None:
             payload["enabled_tools"] = request.enabled_tools
         if request.system_prompt_prefix is not None:
@@ -87,6 +89,7 @@ def _build_turn_input_payload(
         "conversation_id": conversation_id,
         "enabled_tools": request.enabled_tools,
         "selected_file_ids": request.selected_file_ids or [],
+        "rag_namespace": request.rag_namespace,
         "retrieved_chunks": [],
         "system_prompt_prefix": request.system_prompt_prefix,
         **turn_guard_defaults,
@@ -109,6 +112,7 @@ from tools.image_tool import (
 )
 from tools.rag_retrieval_tool import (
     set_active_turn_files,
+    get_active_turn_retrieval_traces,
     clear_active_turn_files,
 )
 
@@ -152,6 +156,19 @@ class ChatRequest(BaseModel):
         description="Custom system prompt prefix configured via Agent Builder workflow",
         example="You are a senior ATS resume optimization specialist."
     )
+    rag_namespace: Optional[str] = Field(
+        default=None,
+        description="Optional isolated Pinecone namespace + BM25 corpus (used by evaluation benchmarks).",
+        example="enterprise-rag-bench",
+    )
+    include_eval_details: bool = Field(
+        default=False,
+        description="When true on /invoke, awaits EvalService and returns retrieval_traces, validation, and evaluation details.",
+    )
+    langfuse_session_id: Optional[str] = Field(
+        default=None,
+        description="Optional Langfuse session override so isolated per-question threads group into one benchmark session.",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -160,6 +177,9 @@ class ChatResponse(BaseModel):
     execution_steps: List[Dict[str, Any]] = Field(..., description="Trace log of visited LangGraph nodes, tool actions, and latency timings")
     status: str = Field(..., description="Final workflow execution status ('completed' or 'error')", example="completed")
     trace_id: Optional[str] = Field(default=None, description="Langfuse OpenTelemetry trace ID for observability and scoring")
+    retrieval_traces: Optional[List[Dict[str, Any]]] = Field(default=None, description="Captured per-stage hybrid retrieval traces when include_eval_details=True")
+    validation: Optional[Dict[str, Any]] = Field(default=None, description="Validator completeness payload when include_eval_details=True")
+    evaluation: Optional[Dict[str, Any]] = Field(default=None, description="EvalService audit result when include_eval_details=True")
 
 
 class ThreadHistoryResponse(BaseModel):
@@ -414,6 +434,7 @@ async def invoke_chat(
     user: Dict[str, Any] = Depends(get_optional_user),
 ):
     """Asynchronously invoke the LangGraph chatbot pipeline with checkpointer memory."""
+    start_time = time.time()
     try:
         raw_thread_id = request.thread_id or str(uuid.uuid4())
         scoped_thread_id = get_scoped_thread_id(raw_thread_id, user)
@@ -432,14 +453,18 @@ async def invoke_chat(
         valid_b64, valid_mime = validate_and_prepare_image(request.image_data, request.mime_type)
         user_langchain_msg = build_human_message(request.message, valid_b64, valid_mime)
 
-        # Set active turn files and user context for RAG retrieval
-        set_active_turn_files(request.selected_file_ids or [], user_id=user.get("user_id"))
+        # Set active turn files, namespace, and user context for RAG retrieval
+        set_active_turn_files(
+            request.selected_file_ids or [],
+            user_id=user.get("user_id"),
+            rag_namespace=request.rag_namespace,
+        )
 
         # Log workflow pipeline execution start with ANSI terminal tree
         RAGTerminalLogger.log_workflow_pipeline_start(
             workflow_name="Agent Builder Pipeline" if request.system_prompt_prefix else "AutoFlow Execution Graph",
             user_query=request.message,
-            selected_file_ids=request.selected_file_ids or [],
+            selected_file_ids=request.selected_file_ids or ([] if not request.rag_namespace else [f"namespace:{request.rag_namespace}"]),
             enabled_tools=request.enabled_tools or ["all"],
             system_prompt_prefix=request.system_prompt_prefix,
         )
@@ -455,24 +480,28 @@ async def invoke_chat(
             else:
                 request.enabled_tools = profile.get("allowed_tools")
         request.enabled_tools = filter_tools_for_user_tier(profile, request.enabled_tools)
-        # Safeguard: if files are selected in scope and document retrieval is allowed by user's tier,
+        # Safeguard: if files or rag_namespace are selected in scope and document retrieval is allowed by user's tier,
         # ensure retrieve_document_context is enabled in enabled_tools
-        if request.selected_file_ids and "retrieve_document_context" in profile.get("allowed_tools", []):
+        if (request.selected_file_ids or request.rag_namespace) and "retrieve_document_context" in profile.get("allowed_tools", []):
             if request.enabled_tools is not None and "retrieve_document_context" not in request.enabled_tools:
                 request.enabled_tools.append("retrieve_document_context")
 
         # Initialize Langfuse tracing (Phase 1, 2)
+        lf_session = request.langfuse_session_id or raw_thread_id
+        invoke_tags = ["autoflow", "invoke", "guest" if not user.get("authenticated") else "authenticated"]
+        if request.rag_namespace:
+            invoke_tags.append(request.rag_namespace)
         handler, trace_id = LangfuseService.get_callback_handler(
             user_id=user_id,
-            session_id=raw_thread_id,
-            tags=["autoflow", "invoke", "guest" if not user.get("authenticated") else "authenticated"],
+            session_id=lf_session,
+            tags=invoke_tags,
         )
         if handler:
             config["callbacks"] = [handler]
             config["metadata"] = {
-                "langfuse_session_id": raw_thread_id,
+                "langfuse_session_id": lf_session,
                 "langfuse_user_id": user_id or "anonymous",
-                "langfuse_tags": ["autoflow", "invoke"],
+                "langfuse_tags": invoke_tags,
             }
 
         # Check existing state in checkpointer (hydrate memory_facts/summary from Supabase on cold start)
@@ -513,7 +542,7 @@ async def invoke_chat(
                 trace_id=trace_id,
                 completeness_score=val_data.get("completeness_score", 100.0),
                 critique=val_data.get("critique", ""),
-                session_id=raw_thread_id,
+                session_id=lf_session,
                 issues=val_data.get("issues", []),
             )
         LangfuseService.flush()
@@ -533,16 +562,28 @@ async def invoke_chat(
         if request.image_data:
             TierRepository.increment_usage(user_id=user_id, resource="images", amount=1)
 
-        # Schedule asynchronous post-turn evaluation (faithfulness, RAG context, citations)
-        background_tasks.add_task(
-            EvalService.evaluate_run_async,
-            user_query=request.message,
-            response_text=response_text,
-            evidence_items=list(final_state.get("evidence", [])),
-            run_id=None,
-            trace_id=trace_id,
-            session_id=raw_thread_id,
-        )
+        retrieval_traces = get_active_turn_retrieval_traces() if request.include_eval_details else None
+        eval_result = None
+        if request.include_eval_details:
+            eval_result = await EvalService.evaluate_run_async(
+                user_query=request.message,
+                response_text=response_text,
+                evidence_items=list(final_state.get("evidence", [])),
+                run_id=None,
+                trace_id=trace_id,
+                session_id=lf_session,
+            )
+        else:
+            # Schedule asynchronous post-turn evaluation (faithfulness, RAG context, citations)
+            background_tasks.add_task(
+                EvalService.evaluate_run_async,
+                user_query=request.message,
+                response_text=response_text,
+                evidence_items=list(final_state.get("evidence", [])),
+                run_id=None,
+                trace_id=trace_id,
+                session_id=lf_session,
+            )
 
         return {
             "thread_id": raw_thread_id,
@@ -550,6 +591,9 @@ async def invoke_chat(
             "response": response_text,
             "execution_steps": final_state.get("execution_steps", []),
             "status": run_status,
+            "retrieval_traces": retrieval_traces,
+            "validation": val_data if request.include_eval_details else None,
+            "evaluation": eval_result,
         }
     except Exception as e:
         print(f"[AutoFlow API] Error in invoke_chat: {e}")

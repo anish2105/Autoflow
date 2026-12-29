@@ -6,15 +6,24 @@ from services.rag_service import RAGService
 # Module-level thread/turn context for trusted file scope injection
 _ACTIVE_TURN_FILE_IDS: List[str] = []
 _ACTIVE_TURN_USER_ID: Optional[str] = None
+_ACTIVE_TURN_RAG_NAMESPACE: Optional[str] = None
 _ACTIVE_TURN_RETRIEVAL_COUNT: int = 0
+_ACTIVE_TURN_RETRIEVAL_TRACES: List[Dict[str, Any]] = []
 
 
-def set_active_turn_files(file_ids: Optional[List[str]], user_id: Optional[str] = None):
-    """Sets authorized file IDs and authenticated user ID for the current request turn."""
-    global _ACTIVE_TURN_FILE_IDS, _ACTIVE_TURN_USER_ID, _ACTIVE_TURN_RETRIEVAL_COUNT
+def set_active_turn_files(
+    file_ids: Optional[List[str]],
+    user_id: Optional[str] = None,
+    rag_namespace: Optional[str] = None,
+):
+    """Sets authorized file IDs, user ID, and optional benchmark namespace for the current request turn."""
+    global _ACTIVE_TURN_FILE_IDS, _ACTIVE_TURN_USER_ID, _ACTIVE_TURN_RAG_NAMESPACE
+    global _ACTIVE_TURN_RETRIEVAL_COUNT, _ACTIVE_TURN_RETRIEVAL_TRACES
     _ACTIVE_TURN_FILE_IDS = list(file_ids) if file_ids else []
     _ACTIVE_TURN_USER_ID = user_id
+    _ACTIVE_TURN_RAG_NAMESPACE = rag_namespace.strip() if rag_namespace else None
     _ACTIVE_TURN_RETRIEVAL_COUNT = 0
+    _ACTIVE_TURN_RETRIEVAL_TRACES = []
 
 
 def get_active_turn_files() -> Tuple[List[str], Optional[str]]:
@@ -22,12 +31,20 @@ def get_active_turn_files() -> Tuple[List[str], Optional[str]]:
     return list(_ACTIVE_TURN_FILE_IDS), _ACTIVE_TURN_USER_ID
 
 
+def get_active_turn_retrieval_traces() -> List[Dict[str, Any]]:
+    """Returns captured per-stage retrieval traces from the active turn."""
+    return list(_ACTIVE_TURN_RETRIEVAL_TRACES)
+
+
 def clear_active_turn_files():
     """Resets active turn file context."""
-    global _ACTIVE_TURN_FILE_IDS, _ACTIVE_TURN_USER_ID, _ACTIVE_TURN_RETRIEVAL_COUNT
+    global _ACTIVE_TURN_FILE_IDS, _ACTIVE_TURN_USER_ID, _ACTIVE_TURN_RAG_NAMESPACE
+    global _ACTIVE_TURN_RETRIEVAL_COUNT, _ACTIVE_TURN_RETRIEVAL_TRACES
     _ACTIVE_TURN_FILE_IDS = []
     _ACTIVE_TURN_USER_ID = None
+    _ACTIVE_TURN_RAG_NAMESPACE = None
     _ACTIVE_TURN_RETRIEVAL_COUNT = 0
+    _ACTIVE_TURN_RETRIEVAL_TRACES = []
 
 
 @tool
@@ -41,8 +58,9 @@ async def retrieve_document_context(query: str) -> str:
     _ACTIVE_TURN_RETRIEVAL_COUNT += 1
     call_num = _ACTIVE_TURN_RETRIEVAL_COUNT
     selected_file_ids, user_id = get_active_turn_files()
+    rag_namespace = _ACTIVE_TURN_RAG_NAMESPACE
 
-    if not selected_file_ids:
+    if not selected_file_ids and not rag_namespace:
         return (
             "NO_FILES_SELECTED: No documents are currently selected in the chat session. "
             "Instruct the user to select one or more documents from the document selector above the chat input "
@@ -51,13 +69,18 @@ async def retrieve_document_context(query: str) -> str:
 
     try:
         # Run Hybrid Search: Dense + BM25 -> RRF (Top 20) -> Cross-Encoder Reranker (Top 10)
+        trace_capture: Dict[str, Any] = {}
         chunks = await RAGService.retrieve_and_rerank(
             query=query,
             selected_file_ids=selected_file_ids,
             user_id=user_id,
             top_n=10,
             iteration=call_num,
+            namespace=rag_namespace,
+            trace_out=trace_capture,
         )
+        if trace_capture:
+            _ACTIVE_TURN_RETRIEVAL_TRACES.append(trace_capture)
 
         if not chunks:
             return (

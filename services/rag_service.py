@@ -129,6 +129,7 @@ class RAGService:
     _pinecone_client = None
     _pinecone_index = None
     _pinecone_initialized = False
+    _namespace_bm25_cache: Dict[str, Dict[str, Any]] = {}
 
     @classmethod
     def _init_pinecone(cls):
@@ -327,6 +328,8 @@ class RAGService:
         mime_type: str = "application/pdf",
         user_id: Optional[str] = None,
         document_version: int = 1,
+        namespace: Optional[str] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> int:
         """
         Ingestion pipeline:
@@ -379,6 +382,8 @@ class RAGService:
                     "content_hash": content_hash,
                     "created_at": now_iso,
                 }
+                if extra_metadata:
+                    metadata.update(extra_metadata)
 
                 chunks_to_embed.append(part_text if part_text else f"Page {page_num} of {file_name}")
                 chunk_metadata_info.append({
@@ -434,7 +439,10 @@ class RAGService:
             start_i = b_idx * batch_size
             end_i = min(start_i + batch_size, len(pc_vectors))
             batch = pc_vectors[start_i:end_i]
-            pinecone_idx.upsert(vectors=batch)
+            upsert_kwargs: Dict[str, Any] = {"vectors": batch}
+            if namespace:
+                upsert_kwargs["namespace"] = namespace
+            pinecone_idx.upsert(**upsert_kwargs)
             RAGTerminalLogger.log_pinecone_batch_upsert(
                 batch_num=b_idx + 1,
                 total_batches=total_batches,
@@ -449,11 +457,14 @@ class RAGService:
         try:
             stats = pinecone_idx.describe_index_stats()
             pinecone_total = getattr(stats, "total_vector_count", len(records_to_upsert))
-            query_res = pinecone_idx.query(
-                vector=[0.001] * settings.EMBEDDING_DIMENSION,
-                filter={"file_id": {"$in": [file_id]}},
-                top_k=1000,
-            )
+            verify_kwargs: Dict[str, Any] = {
+                "vector": [0.001] * settings.EMBEDDING_DIMENSION,
+                "filter": {"file_id": {"$in": [file_id]}},
+                "top_k": 1000,
+            }
+            if namespace:
+                verify_kwargs["namespace"] = namespace
+            query_res = pinecone_idx.query(**verify_kwargs)
             verified_doc_vectors = len(query_res.matches)
         except Exception as ve:
             print(f"[RAG Service] Note during Pinecone verification query: {ve}")
@@ -489,15 +500,65 @@ class RAGService:
             return False
 
     @classmethod
+    def _load_namespace_bm25_entry(cls, namespace: str) -> Optional[Dict[str, Any]]:
+        """Loads and caches a pre-built BM25 corpus for an isolated benchmark namespace."""
+        safe_ns = re.sub(r"[^a-zA-Z0-9_.-]+", "_", namespace.strip())
+        corpus_path = settings.ROOT_DIR / "benchmark_data" / "reports" / f"bm25_corpus_{safe_ns}.jsonl"
+        if not corpus_path.exists():
+            return None
+
+        mtime = corpus_path.stat().st_mtime
+        cached = cls._namespace_bm25_cache.get(safe_ns)
+        if cached and cached.get("mtime") == mtime:
+            return cached
+
+        chunks: List[Dict[str, Any]] = []
+        tokenized_corpus: List[List[str]] = []
+        with open(corpus_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                rec = json.loads(raw)
+                text = (rec.get("metadata", {}).get("text") or "").strip()
+                if not text:
+                    continue
+                chunks.append(rec)
+                tokenized_corpus.append(tokenize_text(text))
+
+        bm25 = BM25Okapi(tokenized_corpus) if (chunks and any(tokenized_corpus)) else None
+        entry = {
+            "mtime": mtime,
+            "chunks": chunks,
+            "bm25": bm25,
+        }
+        cls._namespace_bm25_cache[safe_ns] = entry
+        return entry
+
+    @classmethod
     def _get_candidate_chunks_in_scope(
         cls,
         selected_file_ids: List[str],
         user_id: Optional[str] = None,
+        namespace: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Retrieves all chunk records matching selected_file_ids on demand from Supabase PostgreSQL.
-        NO global in-memory store: loads parsed_pages directly from the database for the active query.
+        Retrieves all chunk records matching selected_file_ids on demand from Supabase PostgreSQL
+        or from a cached benchmark namespace JSONL corpus when `namespace` is provided.
         """
+        if namespace:
+            entry = cls._load_namespace_bm25_entry(namespace)
+            if entry:
+                all_ns_chunks = entry["chunks"]
+                if not selected_file_ids or "*" in selected_file_ids:
+                    return all_ns_chunks
+                allowed = set(selected_file_ids)
+                return [
+                    c for c in all_ns_chunks
+                    if (c.get("metadata", {}).get("file_id") in allowed)
+                    or (c.get("metadata", {}).get("dataset_doc_uuid") in allowed)
+                ]
+
         scoped_chunks: List[Dict[str, Any]] = []
 
         for fid in selected_file_ids:
@@ -550,6 +611,7 @@ class RAGService:
         selected_file_ids: List[str],
         user_id: Optional[str] = None,
         top_k: int = 30,
+        namespace: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Executes Dense Vector Similarity Search strictly against Pinecone Cloud Index.
@@ -562,20 +624,19 @@ class RAGService:
                 "In-memory vector storage is disabled. Please verify PINECONE_API_KEY."
             )
 
-        filter_dict: Dict[str, Any] = {
-            "file_id": {"$in": selected_file_ids}
+        query_kwargs: Dict[str, Any] = {
+            "vector": query_vector,
+            "top_k": top_k,
+            "include_metadata": True,
         }
-        # Note: Do not constrain on user_id when selected_file_ids are explicitly provided.
-        # Files are already access-authorized at the session/repository level. Adding user_id
-        # causes false zero-vector retrieval if a document was ingested under a guest/admin ID.
+        if namespace:
+            query_kwargs["namespace"] = namespace
+
+        if selected_file_ids and "*" not in selected_file_ids:
+            query_kwargs["filter"] = {"file_id": {"$in": selected_file_ids}}
 
         try:
-            res = pinecone_idx.query(
-                vector=query_vector,
-                top_k=top_k,
-                include_metadata=True,
-                filter=filter_dict,
-            )
+            res = pinecone_idx.query(**query_kwargs)
             dense_results = []
             for match in res.get("matches", []):
                 dense_results.append({
@@ -595,18 +656,43 @@ class RAGService:
         selected_file_ids: List[str],
         user_id: Optional[str] = None,
         top_k: int = 30,
+        namespace: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Executes BM25 Sparse Keyword Search across authorized file chunks.
+        Executes BM25 Sparse Keyword Search across authorized file chunks or benchmark namespace corpus.
         """
-        scoped = cls._get_candidate_chunks_in_scope(selected_file_ids, user_id)
+        tokenized_query = tokenize_text(query)
+        if not tokenized_query:
+            return []
+
+        if namespace and (not selected_file_ids or "*" in selected_file_ids):
+            entry = cls._load_namespace_bm25_entry(namespace)
+            if not entry or not entry.get("bm25"):
+                return []
+            try:
+                scoped = entry["chunks"]
+                doc_scores = entry["bm25"].get_scores(tokenized_query)
+                scored = [
+                    {
+                        "id": chunk["id"],
+                        "score": float(score),
+                        "metadata": chunk.get("metadata", {}),
+                    }
+                    for chunk, score in zip(scoped, doc_scores)
+                    if score > 0.0
+                ]
+                scored.sort(key=lambda x: x["score"], reverse=True)
+                return scored[:top_k]
+            except Exception as e:
+                print(f"[RAG Service] Benchmark namespace BM25 scoring error: {e}")
+                return []
+
+        scoped = cls._get_candidate_chunks_in_scope(selected_file_ids, user_id, namespace=namespace)
         if not scoped:
             return []
 
         tokenized_corpus = [tokenize_text(c["metadata"].get("text", "")) for c in scoped]
-        tokenized_query = tokenize_text(query)
-
-        if not tokenized_query or not any(tokenized_corpus):
+        if not any(tokenized_corpus):
             return []
 
         try:
@@ -744,6 +830,8 @@ class RAGService:
         user_id: Optional[str] = None,
         top_n: int = 10,
         iteration: int = 1,
+        namespace: Optional[str] = None,
+        trace_out: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Complete Hybrid Retrieval Pipeline:
@@ -752,40 +840,52 @@ class RAGService:
         3. Reciprocal Rank Fusion (Top 20).
         4. Cross-Encoder reranking (Top 10).
         """
-        if not selected_file_ids:
+        if not selected_file_ids and not namespace:
             return []
+
+        effective_file_ids = selected_file_ids or ["*"]
 
         # 0. Terminal banner for retrieval start
         RAGTerminalLogger.log_retrieval_start(
             query=query,
-            selected_file_ids=selected_file_ids,
+            selected_file_ids=effective_file_ids,
             iteration=iteration,
         )
 
         # 1. Embed query
+        t0 = time.perf_counter()
         query_vector = cls.embed_query(query)
+        embed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         # 2. Parallel searches
         # Dense Semantic Vector Search strictly from Pinecone Cloud Index (100% Cloud)
+        t_dense = time.perf_counter()
         dense_results = cls.search_dense(
             query_vector=query_vector,
-            selected_file_ids=selected_file_ids,
+            selected_file_ids=effective_file_ids,
             user_id=user_id,
             top_k=30,
+            namespace=namespace,
         )
+        dense_ms = round((time.perf_counter() - t_dense) * 1000, 2)
         RAGTerminalLogger.log_dense_results(
             dense_results=dense_results,
             is_pinecone=True,
             top_k=8,
         )
 
+        t_bm25 = time.perf_counter()
         bm25_results = cls.search_bm25(
             query=query,
-            selected_file_ids=selected_file_ids,
+            selected_file_ids=effective_file_ids,
             user_id=user_id,
             top_k=30,
+            namespace=namespace,
         )
-        scoped_chunks = cls._get_candidate_chunks_in_scope(selected_file_ids, user_id)
+        bm25_ms = round((time.perf_counter() - t_bm25) * 1000, 2)
+        scoped_chunks = cls._get_candidate_chunks_in_scope(
+            effective_file_ids, user_id, namespace=namespace
+        )
         tokenized_query = tokenize_text(query)
         RAGTerminalLogger.log_bm25_results(
             bm25_results=bm25_results,
@@ -795,12 +895,14 @@ class RAGService:
         )
 
         # 3. Reciprocal Rank Fusion (Top 20 candidates)
+        t_rrf = time.perf_counter()
         fused_candidates = cls.merge_rrf(
             dense_results=dense_results,
             bm25_results=bm25_results,
             k=60,
             top_n=20,
         )
+        rrf_ms = round((time.perf_counter() - t_rrf) * 1000, 2)
         RAGTerminalLogger.log_rrf_fusion(
             fused_candidates=fused_candidates,
             dense_results=dense_results,
@@ -810,16 +912,52 @@ class RAGService:
         )
 
         # 4. Cross-Encoder Reranker (Top 10 chunks)
+        t_rerank = time.perf_counter()
         top_chunks = await cls.rerank_candidates(
             query=query,
             candidates=fused_candidates,
             top_n=top_n,
         )
+        rerank_ms = round((time.perf_counter() - t_rerank) * 1000, 2)
         RAGTerminalLogger.log_rerank_results(
             reranked_chunks=top_chunks,
             top_n=top_n,
         )
 
-        return top_chunks
+        if trace_out is not None:
+            def _compact(items: List[Dict[str, Any]], score_key: str = "score") -> List[Dict[str, Any]]:
+                out = []
+                for idx, ch in enumerate(items, start=1):
+                    meta = ch.get("metadata", {})
+                    out.append({
+                        "rank": idx,
+                        "chunk_id": ch.get("id", ""),
+                        "file_id": meta.get("file_id", ""),
+                        "dataset_doc_uuid": meta.get("dataset_doc_uuid") or meta.get("file_id", ""),
+                        "file_name": meta.get("file_name", ""),
+                        "source_type": meta.get("source_type", ""),
+                        "page_number": meta.get("page_number", 1),
+                        "score": round(float(ch.get("rrf_score") or ch.get(score_key) or 0.0), 6),
+                        "text_snippet": (meta.get("text", "") or "")[:600],
+                    })
+                return out
+
+            trace_out.update({
+                "query": query,
+                "iteration": iteration,
+                "namespace": namespace,
+                "corpus_size": len(scoped_chunks),
+                "timings_ms": {
+                    "embed_ms": embed_ms,
+                    "dense_ms": dense_ms,
+                    "bm25_ms": bm25_ms,
+                    "rrf_ms": rrf_ms,
+                    "rerank_ms": rerank_ms,
+                },
+                "dense_top": _compact(dense_results[:20]),
+                "bm25_top": _compact(bm25_results[:20]),
+                "rrf_top20": _compact(fused_candidates, score_key="rrf_score"),
+                "reranked_top": _compact(top_chunks, score_key="rrf_score"),
+            })
 
         return top_chunks

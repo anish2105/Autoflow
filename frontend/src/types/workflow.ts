@@ -23,10 +23,23 @@ export type WorkflowNodeType =
   | 'export_excel'
   | 'export_txt';
 
+export const OPTIONAL_TOOL_NODE_TYPES: WorkflowNodeType[] = [
+  'rag',
+  'web_scrape',
+  'web_search',
+  'calculate',
+  'time',
+  'vision',
+];
+
+export function isOptionalToolType(type: WorkflowNodeType): boolean {
+  return OPTIONAL_TOOL_NODE_TYPES.includes(type);
+}
+
 export interface WorkflowPort {
   id: string;
   name: string;
-  type: 'input' | 'output';
+  type: 'input' | 'output' | 'tool';
   color?: string;
 }
 
@@ -44,6 +57,8 @@ export interface WorkflowNode {
     urls?: string[];
     export_title?: string;
     description?: string;
+    attached_tools?: WorkflowNodeType[];
+    tool_configs?: Record<string, Record<string, any>>;
     [key: string]: any;
   };
   status?: 'idle' | 'running' | 'completed' | 'error';
@@ -55,6 +70,7 @@ export interface WorkflowEdge {
   toNodeId: string;
   fromPort?: string;
   toPort?: string;
+  edgeType?: 'flow' | 'tool';
 }
 
 export interface WorkflowDefinition {
@@ -80,4 +96,3 @@ export interface ToolPaletteItem {
   badge?: string;
   defaultConfig?: Record<string, any>;
 }
-

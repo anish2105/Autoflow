@@ -480,14 +480,15 @@ def _resolve_llm_model_and_streaming(llm) -> tuple[str, bool]:
     return model_name, streaming
 
 
-async def invoke_llm_with_retry(llm, messages, max_retries: int = 2, initial_delay: float = 1.5):
-    """Invoke LLM with graceful retry, exponential backoff, and model fallback on 503/geo/model errors."""
+async def invoke_llm_with_retry(llm, messages, max_retries: int = 2, initial_delay: float = 1.5, timeout_seconds: float = 45.0):
+    """Invoke LLM with timeout, graceful retry, exponential backoff, and model fallback on 503/geo/timeout errors."""
     for attempt in range(max_retries + 1):
         try:
-            return await llm.ainvoke(messages)
+            return await asyncio.wait_for(llm.ainvoke(messages), timeout=timeout_seconds)
         except Exception as e:
             err_msg = str(e)
-            is_transient = any(
+            is_timeout = isinstance(e, asyncio.TimeoutError) or "TimeoutError" in type(e).__name__
+            is_transient = is_timeout or any(
                 k in err_msg
                 for k in [
                     "429",
@@ -507,12 +508,12 @@ async def invoke_llm_with_retry(llm, messages, max_retries: int = 2, initial_del
             )
             if is_transient and attempt < max_retries:
                 delay = initial_delay * (attempt + 1)
-                print(f"[AutoFlow LLM] Transient error encountered ({err_msg[:60]}...). Retrying {attempt+1}/{max_retries} in {delay}s...")
+                print(f"[AutoFlow LLM] Transient error encountered ({type(e).__name__}: {err_msg[:60]}...). Retrying {attempt+1}/{max_retries} in {delay}s...")
                 await asyncio.sleep(delay)
                 continue
 
             current_model, is_streaming = _resolve_llm_model_and_streaming(llm)
-            should_fallback = any(
+            should_fallback = is_timeout or any(
                 k in err_msg
                 for k in [
                     "503",
@@ -644,12 +645,18 @@ async def agent_node(state: AgentState) -> Dict[str, Any]:
 
     # 4. Inject trusted Document RAG Scope into prompt
     selected_files = state.get("selected_file_ids")
-    if selected_files:
+    rag_namespace = state.get("rag_namespace")
+    if selected_files or rag_namespace:
+        scope_desc = (
+            f"an isolated knowledge base namespace '{rag_namespace}'"
+            if rag_namespace and not selected_files
+            else f"{len(selected_files)} document(s) for this query: {selected_files}"
+        )
         files_system_msg = SystemMessage(
             content=(
                 f"## ATTACHED / SELECTED DOCUMENTS SCOPE\n"
-                f"The user has explicitly selected {len(selected_files)} document(s) for this query: {selected_files}.\n"
-                f"When answering questions about these files, invoke the `retrieve_document_context` tool with a specific search query.\n"
+                f"The user has attached {scope_desc}.\n"
+                f"When answering questions about meetings, internal docs, or workspace knowledge, ALWAYS invoke the `retrieve_document_context` tool with a specific search query.\n"
                 f"Ground your answer strictly on retrieved excerpts. Keep your response clean, natural, and well-structured using markdown tables and bullet points. Do not insert quote strings inside citation tags."
             )
         )
@@ -883,12 +890,16 @@ async def parallel_tools_node(state: AgentState) -> Dict[str, Any]:
     """Parallel Tool Executor with signature deduplication, per-tool circuit breakers, and turn budget."""
     start_time = time.perf_counter()
 
-    # Synchronize trusted runtime document scope while preserving active user_id
+    # Synchronize trusted runtime document scope while preserving active user_id and namespace
     selected_files = state.get("selected_file_ids")
-    if selected_files is not None:
+    rag_namespace = state.get("rag_namespace")
+    if selected_files is not None or rag_namespace is not None:
         current_files, current_uid = get_active_turn_files()
-        if list(selected_files) != current_files:
-            set_active_turn_files(selected_files, user_id=current_uid)
+        set_active_turn_files(
+            selected_files,
+            user_id=current_uid,
+            rag_namespace=rag_namespace,
+        )
 
     messages = state.get("messages", [])
     last_msg = messages[-1] if messages else None
